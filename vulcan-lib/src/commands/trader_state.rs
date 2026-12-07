@@ -17,9 +17,8 @@ use phoenix_rise::api::{
     PhoenixMetadata, SubaccountState, Trader, TraderKey,
 };
 use phoenix_rise::math::{
-    static_liquidation_price_ticks, BaseLots, LimitOrder as MarginLimitOrder, MarketMargin,
-    QuoteLots, Side as MarginSide, SignedBaseLots, SignedQuoteLots, StaticLiquidationPriceParams,
-    Ticks, TraderPortfolio, TraderPortfolioMargin,
+    static_liquidation_price_ticks, MarketMargin, QuoteLots, SignedBaseLots, SignedQuoteLots,
+    StaticLiquidationPriceParams, Ticks, TraderPortfolio, TraderPortfolioMargin,
 };
 use phoenix_rise::types::prelude::{
     CollateralAssetsResponse, CooldownStatus, Decimal as UiDecimal, MarketStatsUpdate,
@@ -34,7 +33,7 @@ use phoenix_rise::types::prelude::{
 };
 use serde::Serialize;
 use solana_pubkey::Pubkey;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TraderStateResponse {
@@ -793,6 +792,9 @@ fn market_stats_update(
     })
 }
 
+/// Upper bound on concurrent market-view requests while hydrating metadata.
+const MARKET_STATS_HYDRATION_CONCURRENCY: usize = 4;
+
 async fn hydrate_metadata_for_trader_state(
     ctx: &AppContext,
     metadata: &mut PhoenixMetadata,
@@ -801,9 +803,20 @@ async fn hydrate_metadata_for_trader_state(
     refresh_held_spot_pricing(metadata, state, || ctx.fetch_live_spot_collaterals()).await?;
     let missing_symbols = symbols_needing_prices(state, metadata);
 
+    // Fetch the missing market views concurrently (bounded, to stay inside
+    // the API rate budget), then apply them in order.
+    let mut views = Vec::with_capacity(missing_symbols.len());
+    for chunk in missing_symbols.chunks(MARKET_STATS_HYDRATION_CONCURRENCY) {
+        let fetches: Vec<_> = chunk
+            .iter()
+            .map(|symbol| crate::commands::market::fetch_market_stats(ctx, symbol))
+            .collect();
+        views.extend(chunk.iter().zip(futures::future::join_all(fetches).await));
+    }
+
     let mut unresolved = Vec::new();
-    for symbol in &missing_symbols {
-        let view = match crate::commands::market::fetch_market_stats(ctx, symbol).await {
+    for (symbol, view) in views {
+        let view = match view {
             Ok(view) => view,
             Err(err) => {
                 unresolved.push(format!("{}: {}", symbol, err.message));
@@ -870,39 +883,7 @@ pub(crate) fn subaccount_portfolio(
     portfolio.authority = *authority;
     portfolio.trader_pda_index = trader_pda_index;
     portfolio.trader_subaccount_index = subaccount.subaccount_index;
-    portfolio.limit_orders = margin_limit_orders(subaccount);
     portfolio
-}
-
-/// phoenix-rise 0.17.0's `SubaccountState::to_trader_portfolio` reads an order
-/// as a bid only when its side is "Buy", but `LimitOrder::side` holds "Bid" or
-/// "Ask", so every bid was margined as an ask. Rebuild the orders here.
-fn margin_limit_orders(subaccount: &SubaccountState) -> HashMap<String, Vec<MarginLimitOrder>> {
-    let mut by_symbol: HashMap<String, Vec<MarginLimitOrder>> = HashMap::new();
-    for ((symbol, _), order) in &subaccount.orders {
-        let side =
-            if order.side.eq_ignore_ascii_case("bid") || order.side.eq_ignore_ascii_case("buy") {
-                MarginSide::Bid
-            } else {
-                MarginSide::Ask
-            };
-        by_symbol
-            .entry(symbol.clone())
-            .or_default()
-            .push(MarginLimitOrder {
-                price: Ticks::new(order.price_ticks.max(0) as u64),
-                side,
-                order_sequence_number: order.order_sequence_number,
-                base_lot_size: BaseLots::new(order.size_remaining_lots),
-                initial_trade_size: BaseLots::new(order.initial_size_lots),
-                reduce_only: order.reduce_only,
-                is_stop_loss: order.is_stop_loss,
-            });
-    }
-    for orders in by_symbol.values_mut() {
-        orders.sort_by_key(|order| order.order_sequence_number);
-    }
-    by_symbol
 }
 
 fn spot_collateral_balances(
@@ -1237,7 +1218,7 @@ fn price_decimal_from_f64(value: f64) -> UiDecimal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use phoenix_rise::api::ExchangeView;
     use phoenix_rise::types::prelude::{
@@ -1306,8 +1287,8 @@ mod tests {
             asset_id: 1,
             market_status: MarketStatus::Active,
             metadata: None,
-            market_pubkey: "market".to_string(),
-            spline_pubkey: "spline".to_string(),
+            market_pubkey: Pubkey::new_from_array([11; 32]).to_string(),
+            spline_pubkey: Pubkey::new_from_array([12; 32]).to_string(),
             tick_size: 10,
             base_lots_decimals: 3,
             taker_fee: 0.0,
@@ -1342,7 +1323,9 @@ mod tests {
         }
     }
 
-    fn metadata(with_spot_registry: bool) -> PhoenixMetadata {
+    /// One-market (SOL) metadata whose account keys parse as pubkeys, so
+    /// order tickets can resolve against it.
+    pub(crate) fn metadata(with_spot_registry: bool) -> PhoenixMetadata {
         let authorities = AuthoritySetView {
             root_authority: "root".to_string(),
             risk_authority: "risk".to_string(),
@@ -1357,9 +1340,9 @@ mod tests {
                 pending_authorities: authorities,
                 canonical_mint: "mint".to_string(),
                 global_vault: "vault".to_string(),
-                perp_asset_map: "perp-map".to_string(),
-                global_trader_index: vec!["gti".to_string()],
-                active_trader_buffer: vec!["atb".to_string()],
+                perp_asset_map: Pubkey::new_from_array([13; 32]).to_string(),
+                global_trader_index: vec![Pubkey::new_from_array([14; 32]).to_string()],
+                active_trader_buffer: vec![Pubkey::new_from_array([15; 32]).to_string()],
                 withdraw_queue: "withdraw-queue".to_string(),
             },
             markets: [("SOL".to_string(), sol_market())].into_iter().collect(),
@@ -1771,6 +1754,9 @@ mod tests {
 
         let portfolio = subaccount_portfolio(&authority(), 0, subaccount, &metadata(true));
 
-        assert_eq!(portfolio.limit_orders["SOL"][0].side, MarginSide::Bid);
+        assert_eq!(
+            portfolio.limit_orders["SOL"][0].side,
+            phoenix_rise::math::Side::Bid
+        );
     }
 }

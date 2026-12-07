@@ -84,6 +84,34 @@ impl Clone for AppContext {
 }
 
 impl AppContext {
+    /// Offline context rooted at `vulcan_dir`, for tests that exercise local
+    /// state (ledgers, locks, paper state) without network calls.
+    #[cfg(test)]
+    pub(crate) fn for_tests(vulcan_dir: PathBuf) -> Self {
+        let config = VulcanConfig::default();
+        let wallet_store = WalletStore::new(&vulcan_dir).expect("test wallet store");
+        let (http_client, api_auth_error) =
+            crate::auth::build_http_client(&config, &vulcan_dir).expect("test http client");
+        Self {
+            config,
+            wallet_store,
+            output_format: OutputFormat::Json,
+            dry_run: false,
+            yes: true,
+            verbose: false,
+            watch: false,
+            vulcan_dir,
+            http_client,
+            raw_http_client: reqwest::Client::new(),
+            session_id: "test-session".to_string(),
+            agent_log: None,
+            session_wallet: None,
+            api_auth_error,
+            wallet_override: None,
+            metadata: OnceCell::new(),
+        }
+    }
+
     /// Build an AppContext from global CLI flags and config.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -209,11 +237,15 @@ impl AppContext {
 
         match self.http_client.get_exchange_snapshot().await {
             Ok(snapshot) => {
-                store_cached_exchange_snapshot(
+                // The fetched snapshot is valid; a failed cache write only
+                // costs a refetch next time.
+                if let Err(err) = store_cached_exchange_snapshot(
                     &self.vulcan_dir,
                     &self.config.network.api_url,
                     &snapshot,
-                )?;
+                ) {
+                    tracing::warn!("exchange snapshot cache write failed: {}", err.message);
+                }
                 Ok(snapshot)
             }
             Err(err) => {
@@ -235,15 +267,26 @@ impl AppContext {
     /// Fetch the spot collateral registry live, bypassing both the metadata
     /// `OnceCell` and the disk snapshot cache. Oracle-priced collateral
     /// carries its price in the registry, so cached copies can be hours old.
+    ///
+    /// Reads the collateral assets route first; the full exchange snapshot is
+    /// a fallback for when that route fails or returns no assets.
     pub(crate) async fn fetch_live_spot_collaterals(
         &self,
     ) -> Result<CollateralAssetsResponse, crate::error::VulcanError> {
+        let assets_err = match self.http_client.collateral().get_assets().await {
+            Ok(assets) if !assets.assets.is_empty() => return Ok(assets),
+            Ok(_) => "collateral assets route returned no assets".to_string(),
+            Err(err) => err.to_string(),
+        };
         let mut snapshot = self
             .http_client
             .get_exchange_snapshot()
             .await
             .map_err(|e| {
-                crate::error::VulcanError::api("SPOT_ORACLE_REFRESH_FAILED", e.to_string())
+                crate::error::VulcanError::api(
+                    "SPOT_ORACLE_REFRESH_FAILED",
+                    format!("{assets_err}; exchange snapshot fallback: {e}"),
+                )
             })?;
         if let Err(err) = store_cached_exchange_snapshot(
             &self.vulcan_dir,
@@ -252,20 +295,16 @@ impl AppContext {
         ) {
             tracing::warn!("exchange snapshot cache write failed: {}", err.message);
         }
-        if !snapshot.spot_collaterals.is_empty() {
-            return Ok(CollateralAssetsResponse {
-                slot: Some(snapshot.slot.into()),
-                assets: std::mem::take(&mut snapshot.spot_collaterals),
-            });
+        if snapshot.spot_collaterals.is_empty() {
+            return Err(crate::error::VulcanError::api(
+                "SPOT_ORACLE_REFRESH_FAILED",
+                format!("{assets_err}; exchange snapshot has no spot collateral registry"),
+            ));
         }
-        // Snapshots from servers that predate spot collateral omit the registry.
-        self.http_client
-            .collateral()
-            .get_assets()
-            .await
-            .map_err(|e| {
-                crate::error::VulcanError::api("SPOT_ORACLE_REFRESH_FAILED", e.to_string())
-            })
+        Ok(CollateralAssetsResponse {
+            slot: Some(snapshot.slot.into()),
+            assets: std::mem::take(&mut snapshot.spot_collaterals),
+        })
     }
 
     /// Hydrate SDK margin metadata from the on-chain PerpAssetMap.

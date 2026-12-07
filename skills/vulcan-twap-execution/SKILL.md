@@ -334,6 +334,8 @@ Final reports should include these columns when available: slice, time, fill ID 
 
 - **On `network` error**: Pause, retry the current slice after backoff.
 - **On `tx_failed`**: Check position state before retrying. See `vulcan-error-recovery` skill.
+- **On `TX_STATUS_UNKNOWN`**: The slice was submitted but not confirmed; the run pauses with the signature in the ledger. Resume checks it on-chain: a confirmed slice is booked as submitted (its fill comes from trade history when indexed, never assumed) and is not resent; a slice whose tx failed on-chain is resent. A signature that cannot be found stays unresolved. If resume returns `STRATEGY_TX_RECONCILE_REQUIRED`, check the signature yourself, then resume with `--from-step <N+1>` (landed) or `--from-step <N>` (not landed).
+- **In `confirm_each`**: The run pauses after every slice with `confirm_each: awaiting explicit resume for next slice`. Report the fill, get approval, then resume for the next slice.
 - **On `rate_limit`**: Wait and retry. A 60s interval between slices should avoid rate limits.
 - **Never skip a slice on error** — pause the loop, diagnose, then resume with `vulcan strategy resume <RUN_ID>` or the TWAP alias `vulcan strategy twap resume <RUN_ID>`.
 

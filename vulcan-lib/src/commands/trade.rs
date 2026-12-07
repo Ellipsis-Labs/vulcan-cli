@@ -510,10 +510,11 @@ pub async fn send_or_dry_run_with_cu_limit(
 
     let signer = wallet.transaction_signer()?;
 
-    let rpc_client = ctx.rpc_client();
+    let rpc_client = ctx.rpc_client_async();
 
     let recent_blockhash = rpc_client
         .get_latest_blockhash()
+        .await
         .map_err(|e| VulcanError::network("BLOCKHASH_FAILED", e.to_string()))?;
 
     let cu_limit = cu_limit.min(MAX_CU_LIMIT);
@@ -550,12 +551,146 @@ pub async fn send_or_dry_run_with_cu_limit(
         ));
     }
 
-    let sig = rpc_client
-        .send_and_confirm_transaction(&vtx)
-        .map_err(|e| VulcanError::tx_failed("TX_SEND_FAILED", e.to_string()))?;
+    let tx_sig = *vtx.signatures.first().ok_or_else(|| {
+        VulcanError::internal(
+            "TX_SIGNATURE_MISSING",
+            "signed transaction has no signature",
+        )
+    })?;
 
-    Ok(Some(sig.to_string()))
+    let send_err = match rpc_client.send_and_confirm_transaction(&vtx).await {
+        Ok(sig) => return Ok(Some(sig.to_string())),
+        Err(err) => err,
+    };
+
+    if classify_send_error(&send_err) == SendErrorClass::Definitive {
+        return Err(tx_send_failed(&tx_sig, &send_err.to_string()));
+    }
+
+    // The tx may have landed even though confirmation failed. Check once so a
+    // landed order is reported as landed and an unknown one is never retried
+    // blindly.
+    let status = observe_signature_status(&rpc_client, &tx_sig, false).await;
+    resolve_ambiguous_send(&tx_sig, &send_err.to_string(), status)
 }
+
+/// Look up one signature's status at `confirmed` commitment. With
+/// `search_history`, signatures older than the RPC status cache are found too.
+pub(crate) async fn observe_signature_status(
+    rpc_client: &solana_rpc_client::nonblocking::rpc_client::RpcClient,
+    tx_sig: &solana_sdk::signature::Signature,
+    search_history: bool,
+) -> ObservedSignatureStatus {
+    let response = if search_history {
+        rpc_client
+            .get_signature_statuses_with_history(std::slice::from_ref(tx_sig))
+            .await
+    } else {
+        rpc_client
+            .get_signature_statuses(std::slice::from_ref(tx_sig))
+            .await
+    };
+    match response {
+        Ok(response) => match response.value.into_iter().next().flatten() {
+            None => ObservedSignatureStatus::NotFound,
+            Some(status)
+                if !status.satisfies_commitment(
+                    solana_commitment_config::CommitmentConfig::confirmed(),
+                ) =>
+            {
+                ObservedSignatureStatus::Pending
+            }
+            Some(status) => match status.err {
+                None => ObservedSignatureStatus::Landed,
+                Some(err) => ObservedSignatureStatus::Failed(err.to_string()),
+            },
+        },
+        Err(err) => ObservedSignatureStatus::Unavailable(err.to_string()),
+    }
+}
+
+/// Whether a `send_and_confirm_transaction` error proves the tx did not land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendErrorClass {
+    /// Preflight/simulation rejection, an RPC rejection of the send itself,
+    /// or an on-chain transaction error: the outcome is known.
+    Definitive,
+    /// Transport, timeout, or confirmation failure: the tx may have landed.
+    Ambiguous,
+}
+
+pub(crate) fn classify_send_error(
+    err: &solana_rpc_client_api::client_error::Error,
+) -> SendErrorClass {
+    use solana_rpc_client_api::client_error::ErrorKind;
+    use solana_rpc_client_api::request::{RpcError, RpcRequest};
+
+    if err.kind.get_transaction_error().is_some() {
+        return SendErrorClass::Definitive;
+    }
+    match err.kind.as_ref() {
+        ErrorKind::RpcError(RpcError::RpcResponseError { .. })
+            if matches!(err.request(), Some(RpcRequest::SendTransaction)) =>
+        {
+            SendErrorClass::Definitive
+        }
+        ErrorKind::SigningError(_) => SendErrorClass::Definitive,
+        _ => SendErrorClass::Ambiguous,
+    }
+}
+
+/// One post-failure `getSignatureStatuses` observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ObservedSignatureStatus {
+    NotFound,
+    /// Seen, but below `confirmed` commitment.
+    Pending,
+    /// Confirmed with no error.
+    Landed,
+    /// Confirmed with a transaction error.
+    Failed(String),
+    /// The status query itself failed.
+    Unavailable(String),
+}
+
+fn tx_send_failed(tx_sig: &solana_sdk::signature::Signature, detail: &str) -> VulcanError {
+    VulcanError::tx_failed(
+        "TX_SEND_FAILED",
+        format!("transaction {tx_sig} failed: {detail}"),
+    )
+    .with_tx_signature(tx_sig)
+}
+
+pub(crate) fn resolve_ambiguous_send(
+    tx_sig: &solana_sdk::signature::Signature,
+    send_err: &str,
+    status: ObservedSignatureStatus,
+) -> Result<Option<String>, VulcanError> {
+    let observed = match status {
+        ObservedSignatureStatus::Landed => return Ok(Some(tx_sig.to_string())),
+        ObservedSignatureStatus::Failed(tx_err) => {
+            return Err(tx_send_failed(
+                tx_sig,
+                &format!("{tx_err} (after send error: {send_err})"),
+            ))
+        }
+        ObservedSignatureStatus::NotFound => "not found".to_string(),
+        ObservedSignatureStatus::Pending => "seen but not yet confirmed".to_string(),
+        ObservedSignatureStatus::Unavailable(e) => format!("status check failed: {e}"),
+    };
+    Err(VulcanError::tx_failed(
+        TX_STATUS_UNKNOWN,
+        format!(
+            "transaction {tx_sig} outcome unknown ({observed}) after send error: {send_err}. \
+             Reconcile on-chain (check the signature, positions, and open orders) before retrying."
+        ),
+    )
+    .with_tx_signature(tx_sig))
+}
+
+/// Error code for a submitted transaction whose outcome could not be
+/// determined. The message carries the signature to reconcile.
+pub const TX_STATUS_UNKNOWN: &str = "TX_STATUS_UNKNOWN";
 
 /// Build a conditional-orders account init instruction when the PDA is missing
 /// or exists as the zero-sized system account left behind by some isolated
@@ -1006,6 +1141,60 @@ pub async fn execute(ctx: &AppContext, cmd: TradeCommand) -> Result<(), VulcanEr
     }
 }
 
+fn order_flags(reduce_only: bool) -> OrderFlags {
+    if reduce_only {
+        OrderFlags::ReduceOnly
+    } else {
+        OrderFlags::None
+    }
+}
+
+/// Market-order ticket builder for the trader account `trader_account`, with
+/// the reduce-only flag set when requested.
+pub(crate) fn market_order_ticket(
+    authority: Pubkey,
+    trader_account: Pubkey,
+    symbol: &str,
+    side: Side,
+    num_base_lots: u64,
+    reduce_only: bool,
+) -> phoenix_rise::core::MarketOrderTicketBuilder {
+    phoenix_rise::core::MarketOrderTicket::builder()
+        .authority(authority)
+        .trader_account(trader_account)
+        .symbol(symbol)
+        .side(side)
+        .num_base_lots(num_base_lots)
+        .order_flags(order_flags(reduce_only))
+}
+
+/// Params matching `PhoenixTxBuilder::build_isolated_market_order`, plus the
+/// reduce-only flag that convenience method cannot set.
+fn isolated_market_order_params(
+    side: Side,
+    num_base_lots: u64,
+    collateral: Option<IsolatedCollateralFlow>,
+    reduce_only: bool,
+) -> phoenix_rise::ix::market_order::IsolatedMarketOrderParams {
+    phoenix_rise::ix::market_order::IsolatedMarketOrderParams {
+        side,
+        price_in_ticks: None,
+        num_base_lots,
+        num_quote_lots: None,
+        min_base_lots_to_fill: 0,
+        min_quote_lots_to_fill: 0,
+        self_trade_behavior: phoenix_rise::ix::types::SelfTradeBehavior::Abort,
+        match_limit: None,
+        client_order_id: 0,
+        last_valid_slot: None,
+        order_flags: order_flags(reduce_only),
+        cancel_existing: false,
+        allow_cross_and_isolated: true,
+        collateral,
+        target_leverage_bps: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_market_order_inner(
     ctx: &AppContext,
@@ -1016,7 +1205,7 @@ pub async fn execute_market_order_inner(
     sl: Option<f64>,
     isolated: bool,
     collateral: Option<f64>,
-    _reduce_only: bool,
+    reduce_only: bool,
 ) -> Result<OrderResult, VulcanError> {
     let (wallet, authority, trader_pda) = resolve_wallet_and_pda(ctx, None).await?;
     let builder = ctx.tx_builder().await?;
@@ -1045,13 +1234,10 @@ pub async fn execute_market_order_inner(
         });
 
         let mut ixs = builder
-            .build_isolated_market_order(
+            .build_isolated_market_order_with_params(
                 &trader,
                 symbol,
-                side,
-                num_base_lots,
-                collateral_flow,
-                true, // allow_cross_and_isolated
+                isolated_market_order_params(side, num_base_lots, collateral_flow, reduce_only),
                 bracket.as_ref(),
             )
             .map_err(|e| VulcanError::api("BUILD_ORDER_FAILED", e.to_string()))?;
@@ -1076,12 +1262,14 @@ pub async fn execute_market_order_inner(
             ));
         }
 
-        let mut ticket_builder = phoenix_rise::core::MarketOrderTicket::builder()
-            .authority(authority)
-            .trader_account(trader_pda)
-            .symbol(symbol)
-            .side(side)
-            .num_base_lots(num_base_lots);
+        let mut ticket_builder = market_order_ticket(
+            authority,
+            trader_pda,
+            symbol,
+            side,
+            num_base_lots,
+            reduce_only,
+        );
 
         if let Some(bracket) = bracket {
             let rpc_client = Arc::new(ctx.rpc_client_async());
@@ -1807,7 +1995,13 @@ pub async fn execute_orders_inner(
     let authority = resolve_authority(ctx)?;
     let bundle =
         crate::commands::trader_state::fetch_trader_state_bundle(ctx, &authority, 0).await?;
+    Ok(project_orders(&bundle, symbol))
+}
 
+pub(crate) fn project_orders(
+    bundle: &crate::commands::trader_state::TraderStateBundle,
+    symbol: Option<&str>,
+) -> OrdersResult {
     let mut orders = crate::commands::conditional_orders::trader_state_limit_orders_to_order_infos(
         &bundle.order_data.limit_orders,
         symbol,
@@ -1819,10 +2013,10 @@ pub async fn execute_orders_inner(
         ),
     );
 
-    Ok(OrdersResult {
+    OrdersResult {
         symbol: symbol.map(|s| s.to_ascii_uppercase()),
         orders,
-    })
+    }
 }
 
 async fn execute_orders(ctx: &AppContext, symbol: Option<&str>) -> Result<(), VulcanError> {
@@ -2650,5 +2844,136 @@ mod conditional_cancel_id_tests {
         assert!(
             parse_conditional_order_id("ctp-10-1-unknown", TriggerKind::TakeProfit, 10).is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod reduce_only_tests {
+    use super::*;
+    use phoenix_rise::core::PhoenixTxBuilder;
+
+    fn order_flags_for(reduce_only: bool) -> OrderFlags {
+        let metadata = crate::commands::trader_state::tests::metadata(false);
+        let builder = PhoenixTxBuilder::new(&metadata);
+        let authority = Pubkey::new_from_array([7; 32]);
+        let trader_pda = TraderKey::derive_pda(&authority, 0, 0);
+        let ticket = market_order_ticket(authority, trader_pda, "SOL", Side::Ask, 25, reduce_only)
+            .build()
+            .expect("ticket builds");
+        ticket
+            .to_params(builder.order_ticket_metadata("SOL").expect("SOL metadata"))
+            .expect("params resolve")
+            .order_flags()
+    }
+
+    #[test]
+    fn cross_market_order_carries_reduce_only_flag() {
+        // `reduce_only` used to be dropped, sending a plain market order.
+        assert_eq!(order_flags_for(true), OrderFlags::ReduceOnly);
+        assert_eq!(order_flags_for(false), OrderFlags::None);
+    }
+
+    #[test]
+    fn isolated_market_order_params_carry_reduce_only_flag() {
+        let params = isolated_market_order_params(Side::Bid, 10, None, true);
+        assert_eq!(params.order_flags, OrderFlags::ReduceOnly);
+        assert!(params.allow_cross_and_isolated);
+        let params = isolated_market_order_params(Side::Bid, 10, None, false);
+        assert_eq!(params.order_flags, OrderFlags::None);
+    }
+}
+
+#[cfg(test)]
+mod send_outcome_tests {
+    use super::*;
+    use solana_rpc_client_api::client_error::{Error as ClientError, ErrorKind};
+    use solana_rpc_client_api::request::{RpcError, RpcRequest, RpcResponseErrorData};
+    use solana_sdk::signature::Signature;
+    use solana_sdk::transaction::TransactionError;
+
+    fn sig() -> Signature {
+        Signature::from([9; 64])
+    }
+
+    #[test]
+    fn preflight_and_onchain_errors_are_definitive() {
+        let tx_err = ClientError::from(ErrorKind::TransactionError(
+            TransactionError::InsufficientFundsForFee,
+        ));
+        assert_eq!(classify_send_error(&tx_err), SendErrorClass::Definitive);
+
+        let rejected = ClientError::new_with_request(
+            ErrorKind::RpcError(RpcError::RpcResponseError {
+                code: -32002,
+                message: "Transaction simulation failed".to_string(),
+                data: RpcResponseErrorData::Empty,
+            }),
+            RpcRequest::SendTransaction,
+        );
+        assert_eq!(classify_send_error(&rejected), SendErrorClass::Definitive);
+    }
+
+    #[test]
+    fn transport_and_confirmation_errors_are_ambiguous() {
+        // The tx may already be on-chain: treating these as definitive made
+        // callers resend a landed order.
+        let timeout = ClientError::from(ErrorKind::RpcError(RpcError::ForUser(
+            "unable to confirm transaction".to_string(),
+        )));
+        assert_eq!(classify_send_error(&timeout), SendErrorClass::Ambiguous);
+
+        let io = ClientError::from(ErrorKind::Io(std::io::Error::other("connection reset")));
+        assert_eq!(classify_send_error(&io), SendErrorClass::Ambiguous);
+
+        let status_poll = ClientError::new_with_request(
+            ErrorKind::RpcError(RpcError::RpcResponseError {
+                code: -32005,
+                message: "node is behind".to_string(),
+                data: RpcResponseErrorData::Empty,
+            }),
+            RpcRequest::GetSignatureStatuses,
+        );
+        assert_eq!(classify_send_error(&status_poll), SendErrorClass::Ambiguous);
+    }
+
+    #[test]
+    fn landed_ambiguous_send_reports_signature() {
+        let result = resolve_ambiguous_send(&sig(), "timeout", ObservedSignatureStatus::Landed);
+        assert_eq!(result.unwrap(), Some(sig().to_string()));
+    }
+
+    #[test]
+    fn failed_ambiguous_send_is_tx_send_failed_with_signature() {
+        let err = resolve_ambiguous_send(
+            &sig(),
+            "timeout",
+            ObservedSignatureStatus::Failed("custom program error".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "TX_SEND_FAILED");
+        assert_eq!(err.tx_signature, Some(sig().to_string()));
+        assert!(err.message.contains(&sig().to_string()));
+    }
+
+    #[test]
+    fn unresolved_ambiguous_send_is_status_unknown_with_signature() {
+        for status in [
+            ObservedSignatureStatus::NotFound,
+            ObservedSignatureStatus::Pending,
+            ObservedSignatureStatus::Unavailable("rpc down".to_string()),
+        ] {
+            let err = resolve_ambiguous_send(&sig(), "timeout", status).unwrap_err();
+            assert_eq!(err.code, TX_STATUS_UNKNOWN);
+            assert!(!err.category.is_retryable());
+            assert_eq!(err.tx_signature, Some(sig().to_string()));
+            assert!(err.message.contains(&sig().to_string()));
+        }
+    }
+
+    #[test]
+    fn definitive_send_failure_keeps_signature() {
+        let err = tx_send_failed(&sig(), "simulation failed");
+        assert_eq!(err.code, "TX_SEND_FAILED");
+        assert_eq!(err.tx_signature, Some(sig().to_string()));
     }
 }

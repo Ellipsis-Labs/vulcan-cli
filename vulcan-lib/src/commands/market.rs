@@ -6,7 +6,7 @@ use crate::error::VulcanError;
 use crate::output::{render_success, TableRenderable};
 use phoenix_rise::api::PhoenixHttpError;
 use phoenix_rise::types::prelude::{ApiCandle, CandlesQueryParams, Timeframe};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::Serialize;
 
 // ── Result types ────────────────────────────────────────────────────────
 
@@ -328,84 +328,19 @@ fn map_phoenix_http_err(code: &'static str, err: PhoenixHttpError) -> VulcanErro
     }
 }
 
-fn api_url(ctx: &AppContext, path: &str) -> String {
-    format!(
-        "{}/{}",
-        ctx.config.network.api_url.trim_end_matches('/'),
-        path.trim_start_matches('/')
-    )
-}
-
-async fn fetch_api_json<T: DeserializeOwned>(
-    ctx: &AppContext,
-    path: &str,
-    code: &'static str,
-) -> Result<T, VulcanError> {
-    let url = api_url(ctx, path);
-    let max_attempts: u32 = 3;
-    let mut attempt: u32 = 0;
-    loop {
-        attempt += 1;
-        let response = ctx
-            .raw_http_client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| VulcanError::network(code, e.to_string()))?;
-
-        let status = response.status();
-        let retry_after_seconds = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-        let body = response
-            .text()
-            .await
-            .map_err(|e| VulcanError::network(code, e.to_string()))?;
-
-        if status.is_success() {
-            return serde_json::from_str(&body).map_err(|e| VulcanError::api(code, e.to_string()));
-        }
-
-        if status.as_u16() == 429 {
-            if attempt < max_attempts {
-                let delay = std::time::Duration::from_secs(
-                    retry_after_seconds.unwrap_or(2u64.saturating_mul(attempt as u64)),
-                )
-                .min(std::time::Duration::from_secs(10));
-                tokio::time::sleep(delay).await;
-                continue;
-            }
-            return Err(VulcanError::rate_limit(
-                code,
-                format!(
-                    "{} returned HTTP 429 (rate limited) after {} attempt(s): {}. \
-                     Remedy: wait ~30-60s before retrying, \
-                     or run `vulcan auth login` for the higher authenticated rate budget.",
-                    url, attempt, body
-                ),
-            ));
-        }
-
-        return Err(VulcanError::api(
-            code,
-            format!("{} returned HTTP {}: {}", url, status, body),
-        ));
-    }
-}
-
+/// Market view (`GET /v1/view/market/{symbol}`) through the Rise SDK client,
+/// which carries auth and the SDK's rate-limit retry. The public
+/// `/market/{symbol}/stats` route serves the same `MarketView` handler.
 pub(crate) async fn fetch_market_stats(
     ctx: &AppContext,
     symbol: &str,
 ) -> Result<phoenix_rise::types::prelude::MarketView, VulcanError> {
     let symbol_upper = symbol.to_ascii_uppercase();
-    fetch_api_json(
-        ctx,
-        &format!("/market/{symbol_upper}/stats"),
-        "MARKET_STATS_FETCH_FAILED",
-    )
-    .await
+    ctx.http_client
+        .markets()
+        .get_market_view(&symbol_upper)
+        .await
+        .map_err(|e| map_phoenix_http_err("MARKET_STATS_FETCH_FAILED", e))
 }
 
 pub(crate) async fn fetch_market_quote_price(
@@ -547,15 +482,12 @@ pub async fn execute_info_inner(
     })
 }
 
-pub async fn execute_ticker_inner(
-    ctx: &AppContext,
+/// Mark price (falling back to the book mid) and mid price (falling back to
+/// the mark) from a market view.
+pub(crate) fn mark_and_mid_price(
+    stats: &phoenix_rise::types::prelude::MarketView,
     symbol: &str,
-) -> Result<TickerResult, VulcanError> {
-    let (stats_result, candles_result) = tokio::join!(
-        fetch_market_stats(ctx, symbol),
-        fetch_ticker_candles(ctx, symbol)
-    );
-    let stats = stats_result?;
+) -> Result<(f64, f64), VulcanError> {
     let mark_price = stats
         .market
         .mark_price
@@ -569,6 +501,19 @@ pub async fn execute_ticker_inner(
             )
         })?;
     let mid_price = stats.market.l2_orderbook.mid.unwrap_or(mark_price);
+    Ok((mark_price, mid_price))
+}
+
+pub async fn execute_ticker_inner(
+    ctx: &AppContext,
+    symbol: &str,
+) -> Result<TickerResult, VulcanError> {
+    let (stats_result, candles_result) = tokio::join!(
+        fetch_market_stats(ctx, symbol),
+        fetch_ticker_candles(ctx, symbol)
+    );
+    let stats = stats_result?;
+    let (mark_price, mid_price) = mark_and_mid_price(&stats, symbol)?;
     let oracle_price = stats
         .market
         .spot_price

@@ -70,6 +70,9 @@ pub struct VulcanError {
     pub code: String,
     pub message: String,
     pub source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    /// Signature of a submitted transaction this error refers to, so callers
+    /// can reconcile it without parsing the message.
+    pub tx_signature: Option<String>,
 }
 
 impl VulcanError {
@@ -83,7 +86,13 @@ impl VulcanError {
             code: code.into(),
             message: message.into(),
             source: None,
+            tx_signature: None,
         }
+    }
+
+    pub fn with_tx_signature(mut self, signature: impl ToString) -> Self {
+        self.tx_signature = Some(signature.to_string());
+        self
     }
 
     pub fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
@@ -147,6 +156,9 @@ impl VulcanError {
                 "Check the simulation logs, payer SOL balance, and account state before retrying registration"
             }
             "TX_SEND_FAILED" => "Check wallet SOL balance and account state",
+            "TX_STATUS_UNKNOWN" => {
+                "Do not resend. Look up the signature in the message and reconcile positions and orders on-chain first"
+            }
             "CONFIG_ERROR" | "CONFIG_LOAD_FAILED" | "INIT_FAILED" => {
                 "Run 'vulcan setup' to configure"
             }

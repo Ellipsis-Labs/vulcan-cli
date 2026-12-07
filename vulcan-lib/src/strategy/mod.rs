@@ -26,5 +26,5 @@ pub use types::{
     StrategyLedgerSlice, StrategyLedgerStep, StrategyMarginMode, StrategyMarketSnapshot,
     StrategyMode, StrategyNextTick, StrategyPlannedAction, StrategyPositionSnapshot,
     StrategyProgress, StrategyRunLedger, StrategyRunReport, StrategyRunSummary, StrategySide,
-    StrategySliceStatus, StrategyTick, StrategyWalletContext,
+    StrategySliceStatus, StrategyTick, StrategyUnknownTxOutcome, StrategyWalletContext,
 };

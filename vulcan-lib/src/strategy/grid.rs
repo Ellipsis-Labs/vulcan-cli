@@ -6,12 +6,17 @@ use crate::commands::{market, paper, trade};
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::paper::PaperSide;
+use crate::strategy::execution::{market_snapshot, parse_f64};
 use crate::strategy::log::{
     clear_control_request, default_strategy_runs_dir, read_control_request, write_run_ledger,
-    write_run_report,
+    write_run_report, StrategyRunLock,
 };
 use crate::strategy::reconcile::{reconcile_fill_by_order_id, ReconcileOutcome};
-use crate::strategy::runner::{emit_strategy_tick, recompute_ledger_totals, record_strategy_event};
+use crate::strategy::runner::{
+    emit_strategy_tick, recompute_ledger_totals, reconcile_required_error, record_strategy_event,
+    record_unknown_tx_outcome, resolve_unknown_tx_outcomes, UnknownTxResolution,
+    CONFIRM_EACH_PAUSE_REASON,
+};
 use crate::strategy::safety::{
     validate_live_margin_feasibility, StrategyMarginFeasibility, StrategySafetyPolicy,
 };
@@ -27,9 +32,6 @@ use phoenix_rise::ix::types::Side;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -91,7 +93,7 @@ pub struct GridDetachedRunResult {
 pub async fn run_grid(ctx: &AppContext, args: GridStartArgs) -> Result<GridRunResult, VulcanError> {
     let (config, no_sleep) = build_grid_config(ctx, args).await?;
     let run_id = config.run_id.clone();
-    match run_grid_config(ctx, config, no_sleep, None, None, Vec::new()).await {
+    match run_grid_config(ctx, config, no_sleep, None, None, Vec::new(), None).await {
         Ok(result) => Ok(result),
         Err(err) => {
             mark_run_failed(ctx, &run_id, &err);
@@ -113,7 +115,7 @@ pub async fn run_grid_detached(
     );
     tokio::spawn(async move {
         if let Err(err) =
-            run_grid_config(ctx.as_ref(), config, no_sleep, None, None, Vec::new()).await
+            run_grid_config(ctx.as_ref(), config, no_sleep, None, None, Vec::new(), None).await
         {
             eprintln!("[strategy:{task_run_id}] detached grid failed: {err}");
             mark_run_failed(ctx.as_ref(), &task_run_id, &err);
@@ -165,9 +167,12 @@ pub async fn resume_grid(
     no_sleep: bool,
 ) -> Result<GridRunResult, VulcanError> {
     let runs_dir = default_strategy_runs_dir(&ctx.vulcan_dir);
+    // Lock before reading, so the ledger below is authoritative: no other
+    // runner can record a placement between this read and the next order.
+    // A rejected resume also leaves any pending stop/pause untouched.
+    let run_lock = StrategyRunLock::acquire(&runs_dir, run_id)?;
     let report = crate::strategy::log::load_run_report(&runs_dir, run_id)?;
-    let ledger = crate::strategy::log::load_run_ledger(&runs_dir, run_id)?;
-    clear_control_request(&runs_dir, run_id)?;
+    let mut ledger = crate::strategy::log::load_run_ledger(&runs_dir, run_id)?;
     if ledger.strategy != "grid" {
         return Err(VulcanError::validation(
             "UNSUPPORTED_STRATEGY_RESUME",
@@ -186,6 +191,8 @@ pub async fn resume_grid(
             format!("failed to parse grid config: {e}"),
         )
     })?;
+    reconcile_unknown_grid_outcomes(ctx, &mut ledger, from_step.is_some()).await?;
+    clear_control_request(&runs_dir, run_id)?;
     let ticks = crate::strategy::log::read_run_ticks(&runs_dir, run_id).unwrap_or_default();
     let resume_step = from_step.unwrap_or(ticks.len() as u32 + 1).max(1);
     if config.ticks < resume_step {
@@ -198,8 +205,47 @@ pub async fn resume_grid(
         Some(resume_step),
         Some(ledger),
         ticks,
+        Some(run_lock),
     )
     .await
+}
+
+/// Settle grid transactions whose outcome was unknown before resuming. Only
+/// a transaction that provably did not land is cleared automatically: a
+/// landed one may have left resting orders the ledger does not know about.
+/// An explicit `--from-step` is the caller's statement that they reconciled.
+async fn reconcile_unknown_grid_outcomes(
+    ctx: &AppContext,
+    ledger: &mut StrategyRunLedger,
+    explicit_from_step: bool,
+) -> Result<(), VulcanError> {
+    if ledger.unknown_tx_outcomes.is_empty() {
+        return Ok(());
+    }
+    if explicit_from_step {
+        ledger.unknown_tx_outcomes.clear();
+        return Ok(());
+    }
+    let mut pending = Vec::new();
+    for (outcome, resolution) in resolve_unknown_tx_outcomes(ctx, ledger).await {
+        match resolution {
+            UnknownTxResolution::NotLanded(_) => ledger
+                .unknown_tx_outcomes
+                .retain(|recorded| recorded.tx_signature != outcome.tx_signature),
+            UnknownTxResolution::Landed => {
+                pending.push((outcome, "landed on-chain".to_string()));
+            }
+            UnknownTxResolution::StillUnknown(why) => pending.push((outcome, why)),
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    Err(reconcile_required_error(
+        &ledger.run_id,
+        &pending,
+        "Inspect open orders with `vulcan strategy reconcile-grid <RUN_ID>`, then resume with an explicit --from-step.",
+    ))
 }
 
 async fn build_grid_config(
@@ -339,6 +385,7 @@ async fn run_grid_config(
     start_step: Option<u32>,
     existing_ledger: Option<StrategyRunLedger>,
     mut ticks: Vec<StrategyTick>,
+    run_lock: Option<StrategyRunLock>,
 ) -> Result<GridRunResult, VulcanError> {
     let started_at = existing_ledger
         .as_ref()
@@ -347,8 +394,10 @@ async fn run_grid_config(
     let started = Instant::now();
     let runs_dir = default_strategy_runs_dir(&ctx.vulcan_dir);
     let mut ledger = existing_ledger.unwrap_or_else(|| build_ledger(&config, &started_at));
-    let _run_lock =
-        StrategyRunLock::acquire(&runs_dir, &config.run_id, stale_after_seconds(&config))?;
+    let run_lock = match run_lock {
+        Some(lock) => lock,
+        None => StrategyRunLock::acquire(&runs_dir, &config.run_id)?,
+    };
     ledger.status = "running".to_string();
     ledger.pause_reason = None;
     ledger.run_until_stopped = config.run_until_stopped;
@@ -370,7 +419,7 @@ async fn run_grid_config(
             paused = ledger.status == "paused";
             break;
         }
-        _run_lock.touch();
+        run_lock.touch();
         let market = market_snapshot(ctx, &config.symbol).await?;
         if config.price_drift_guard_bps.is_some() {
             if let Err(err) = config
@@ -400,10 +449,21 @@ async fn run_grid_config(
                     .clone()
                     .unwrap_or_else(|| "paused".to_string()),
             )
-        } else if tick_number == 1 && ledger.totals.submitted_count == 0 {
-            place_initial_grid(ctx, &config, &mut ledger, &market).await?
         } else {
-            maintain_grid(ctx, &config, &mut ledger, &market).await?
+            let result = if tick_number == 1 && ledger.totals.submitted_count == 0 {
+                place_initial_grid(ctx, &config, &mut ledger, &market).await
+            } else {
+                maintain_grid(ctx, &config, &mut ledger, &market).await
+            };
+            match result {
+                Ok(outcome) => outcome,
+                // An unknown-outcome tx pauses the run so resume reconciles
+                // it instead of placing the same orders again.
+                Err(err) => match record_unknown_tx_outcome(&mut ledger, &err, None) {
+                    Some(reason) => GridTickOutcome::paused(reason),
+                    None => return Err(err),
+                },
+            }
         };
 
         progress.cumulative_tokens = ledger.totals.filled_tokens;
@@ -422,6 +482,10 @@ async fn run_grid_config(
             paused = true;
             ledger.status = "paused".to_string();
             ledger.pause_reason = Some(reason);
+        } else if confirm_each_pauses_after_tick(&config, tick_number, &outcome.execution) {
+            paused = true;
+            ledger.status = "paused".to_string();
+            ledger.pause_reason = Some(CONFIRM_EACH_PAUSE_REASON.to_string());
         }
         write_run_ledger(&runs_dir, &ledger)?;
 
@@ -1510,6 +1574,7 @@ fn build_ledger(config: &GridRunConfig, started_at: &str) -> StrategyRunLedger {
         slices,
         last_updated_at: started_at.to_string(),
         pause_reason: None,
+        unknown_tx_outcomes: Vec::new(),
         safety_policy: Some(
             serde_json::to_value(&config.safety_policy).unwrap_or(serde_json::Value::Null),
         ),
@@ -2222,18 +2287,6 @@ fn build_report(
     }
 }
 
-async fn market_snapshot(
-    ctx: &AppContext,
-    symbol: &str,
-) -> Result<StrategyMarketSnapshot, VulcanError> {
-    let ticker = market::execute_ticker_inner(ctx, symbol).await?;
-    Ok(StrategyMarketSnapshot {
-        mark_price: ticker.mark_price,
-        mid_price: ticker.mid_price,
-        funding_rate: ticker.funding_rate,
-    })
-}
-
 async fn account_snapshot(
     ctx: &AppContext,
     config: &GridRunConfig,
@@ -2282,79 +2335,10 @@ async fn account_snapshot(
             StrategyAccountHealth::default(),
         )),
         StrategyMode::ConfirmEach | StrategyMode::AutoExecute => {
-            let margin = crate::commands::margin::execute_status_inner(ctx).await?;
-            let positions = crate::commands::position::execute_list_inner(ctx).await?;
-            let equity = parse_f64(&margin.effective_collateral);
-            let position = positions
-                .positions
-                .iter()
-                .find(|position| position.symbol.eq_ignore_ascii_case(&config.symbol))
-                .map(|position| {
-                    let size_tokens = parse_f64(&position.size).unwrap_or(0.0).abs();
-                    let mark_price = parse_f64(&position.mark_price).unwrap_or(fallback_mark);
-                    let notional_usdc = size_tokens * mark_price;
-                    let exposure = equity
-                        .filter(|equity| equity.abs() >= f64::EPSILON)
-                        .map(|equity| notional_usdc / equity)
-                        .unwrap_or_default();
-                    let entry_price = parse_f64(&position.entry_price);
-                    let liquidation_price = parse_f64(&position.liquidation_price);
-                    let distance_to_liq_bps = liquidation_price.and_then(|liq| {
-                        if mark_price.abs() < f64::EPSILON || liq.abs() < f64::EPSILON {
-                            return None;
-                        }
-                        let is_long = position.side.eq_ignore_ascii_case("long")
-                            || position.side.eq_ignore_ascii_case("buy");
-                        let signed = if is_long {
-                            (mark_price - liq) / mark_price
-                        } else {
-                            (liq - mark_price) / mark_price
-                        };
-                        Some(signed * 10_000.0)
-                    });
-                    let unrealized_pnl_pct = parse_f64(
-                        &position
-                            .unrealized_pnl_pct
-                            .trim_end_matches('%')
-                            .replace(',', ""),
-                    );
-                    StrategyPositionSnapshot {
-                        side: Some(position.side.clone()),
-                        size_tokens,
-                        size_lots: None,
-                        mark_price: Some(mark_price),
-                        notional_usdc,
-                        unrealized_pnl: parse_f64(&position.unrealized_pnl).unwrap_or(0.0),
-                        exposure_ratio: exposure,
-                        entry_price,
-                        liquidation_price,
-                        distance_to_liq_bps,
-                        unrealized_pnl_pct,
-                        initial_margin_usdc: parse_f64(&position.initial_margin),
-                        maintenance_margin_usdc: parse_f64(&position.maintenance_margin),
-                        leverage: Some(exposure),
-                    }
-                })
-                .unwrap_or_default();
-            Ok((
-                position,
-                StrategyAccountHealth {
-                    equity,
-                    collateral: Some(margin.collateral_balance),
-                    available_balance: Some(margin.available_to_withdraw),
-                    risk_state: Some(margin.risk_state),
-                },
-            ))
+            crate::strategy::execution::live_account_snapshot(ctx, &config.symbol, fallback_mark)
+                .await
         }
     }
-}
-
-fn parse_f64(value: &str) -> Option<f64> {
-    let cleaned: String = value
-        .chars()
-        .filter(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'))
-        .collect();
-    cleaned.parse::<f64>().ok()
 }
 
 fn config_center_price(config: &GridRunConfig) -> f64 {
@@ -2493,86 +2477,22 @@ fn control_reason(request: &StrategyControlRequest) -> String {
         .unwrap_or_else(|| format!("{} requested", request.action.as_str()))
 }
 
+/// `confirm_each` stops after every tick that submitted a transaction and
+/// has a successor, so the next placement needs an explicit resume.
+fn confirm_each_pauses_after_tick(
+    config: &GridRunConfig,
+    tick_number: u32,
+    execution: &StrategyExecution,
+) -> bool {
+    config.mode == StrategyMode::ConfirmEach
+        && execution.tx_signature.is_some()
+        && (config.run_until_stopped || tick_number < config.ticks)
+}
+
 fn stale_after_seconds(config: &GridRunConfig) -> u64 {
     config
         .stale_after_seconds
         .unwrap_or_else(|| (config.interval_seconds.saturating_mul(2)).max(180))
-}
-
-struct StrategyRunLock {
-    path: PathBuf,
-}
-
-impl StrategyRunLock {
-    fn acquire(
-        runs_dir: &Path,
-        run_id: &str,
-        stale_after_seconds: u64,
-    ) -> Result<Self, VulcanError> {
-        fs::create_dir_all(runs_dir)
-            .map_err(|e| VulcanError::io("STRATEGY_RUN_DIR_FAILED", e.to_string()))?;
-        let path = runs_dir.join(format!("{run_id}.lock"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                writeln!(
-                    file,
-                    "pid={}\nstarted_at={}",
-                    std::process::id(),
-                    Utc::now().to_rfc3339()
-                )
-                .map_err(|e| VulcanError::io("STRATEGY_LOCK_WRITE_FAILED", e.to_string()))?;
-                Ok(Self { path })
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if lock_is_stale(&path, stale_after_seconds) {
-                    fs::remove_file(&path).map_err(|e| {
-                        VulcanError::io("STRATEGY_LOCK_CLEAR_FAILED", e.to_string())
-                    })?;
-                    return Self::acquire(runs_dir, run_id, stale_after_seconds);
-                }
-                Err(VulcanError::validation(
-                    "STRATEGY_RUN_LOCKED",
-                    format!(
-                        "strategy run {run_id} already has an active local runner lock; stop that process or wait for the lock to become stale"
-                    ),
-                ))
-            }
-            Err(err) => Err(VulcanError::io(
-                "STRATEGY_LOCK_CREATE_FAILED",
-                err.to_string(),
-            )),
-        }
-    }
-
-    fn touch(&self) {
-        let _ = fs::write(
-            &self.path,
-            format!(
-                "pid={}\nupdated_at={}\n",
-                std::process::id(),
-                Utc::now().to_rfc3339()
-            ),
-        );
-    }
-}
-
-impl Drop for StrategyRunLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn lock_is_stale(path: &Path, stale_after_seconds: u64) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return true;
-    };
-    let Ok(modified) = metadata.modified() else {
-        return false;
-    };
-    modified
-        .elapsed()
-        .map(|elapsed| elapsed.as_secs() > stale_after_seconds)
-        .unwrap_or(false)
 }
 
 async fn wait_interval_or_shutdown(seconds: u64) -> bool {
@@ -3096,6 +3016,7 @@ mod tests {
             slices,
             last_updated_at: "2026-01-01T00:00:00Z".to_string(),
             pause_reason: None,
+            unknown_tx_outcomes: Vec::new(),
             safety_policy: None,
         }
     }

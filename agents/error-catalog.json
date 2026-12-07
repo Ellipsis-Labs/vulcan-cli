@@ -300,6 +300,10 @@
       "category": "tx_failed",
       "recovery": "Transaction rejected on-chain. Check wallet SOL balance, account state, and error logs"
     },
+    "TX_STATUS_UNKNOWN": {
+      "category": "tx_failed",
+      "recovery": "Transaction was submitted but its outcome could not be confirmed. Do not resend: look up the signature in the error message, then reconcile positions and open orders on-chain before retrying. Strategy runs pause on this error"
+    },
     "PASSWORD_READ_FAILED": {
       "category": "io",
       "recovery": "Cannot read password. Set VULCAN_WALLET_PASSWORD env var for non-interactive use"
@@ -387,6 +391,22 @@
     "UPDATE_RATE_LIMITED": {
       "category": "rate_limit",
       "recovery": "GitHub API rate limit exceeded (60 req/h unauthenticated). Wait an hour and retry, or rely on the 6-hour update cache."
+    },
+    "TX_SIGNATURE_MISSING": {
+      "category": "internal",
+      "recovery": "Signed transaction carried no signature; nothing was sent. Report a bug"
+    },
+    "INVALID_REDUCE_SIZE": {
+      "category": "validation",
+      "recovery": "Pass a positive, finite reduce size of at least 1 base lot"
+    },
+    "REDUCE_SIZE_EXCEEDS_POSITION": {
+      "category": "validation",
+      "recovery": "Reduce by at most the open position's base lots shown in the message, or use `vulcan position close` to close it fully"
+    },
+    "STRATEGY_TX_RECONCILE_REQUIRED": {
+      "category": "validation",
+      "recovery": "A paused strategy run has submitted transactions with unknown outcomes. Check each listed signature and the live position/orders on-chain; for TWAP and grid, resume with an explicit --from-step once reconciled; for TA, retry resume once the transaction is confirmed or has failed on-chain. A signature the RPC cannot find stays unresolved: it does not prove the transaction never landed"
     }
   }
 }

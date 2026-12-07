@@ -168,8 +168,12 @@ impl StrategySafetyPolicy {
 
     pub fn validate_account(&self, health: &StrategyAccountHealth) -> Result<(), VulcanError> {
         if let Some(risk_state) = &health.risk_state {
+            // Exact match: "Unhealthy" contains "healthy" as a substring.
             let risk_lower = risk_state.to_ascii_lowercase();
-            if !(risk_lower.contains("healthy") || risk_lower == "paper") {
+            if !matches!(
+                risk_lower.as_str(),
+                "healthy" | "zerocollateralnopositions" | "paper"
+            ) {
                 return Err(VulcanError::validation(
                     "STRATEGY_RISK_STATE",
                     format!("risk state is not healthy: {}", risk_state),
@@ -303,6 +307,37 @@ fn positive(name: &str, value: f64) -> Result<f64, VulcanError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn health(risk_state: &str) -> StrategyAccountHealth {
+        StrategyAccountHealth {
+            risk_state: Some(risk_state.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn account_guard_rejects_unhealthy_and_underwater() {
+        // "Unhealthy" contains "healthy"; a substring check let it through.
+        let policy = StrategySafetyPolicy::default();
+        for state in [
+            "Unhealthy",
+            "Underwater",
+            "snapshot_error: TRADER_STATE_FETCH_FAILED",
+        ] {
+            let err = policy.validate_account(&health(state)).unwrap_err();
+            assert_eq!(err.code, "STRATEGY_RISK_STATE", "{state} must be rejected");
+        }
+    }
+
+    #[test]
+    fn account_guard_accepts_healthy_states() {
+        let policy = StrategySafetyPolicy::default();
+        for state in ["Healthy", "ZeroCollateralNoPositions", "paper"] {
+            policy
+                .validate_account(&health(state))
+                .unwrap_or_else(|err| panic!("{state} must pass: {err}"));
+        }
+    }
 
     #[test]
     fn plan_limit_reports_large_auto_execute() {

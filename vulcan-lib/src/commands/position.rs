@@ -498,6 +498,52 @@ pub async fn execute_show_inner(
     })
 }
 
+/// Close and reduce orders may only shrink the position, so they always
+/// carry the reduce-only flag.
+fn reduce_only_ticket(
+    authority: Pubkey,
+    trader_account: Pubkey,
+    symbol: &str,
+    side: Side,
+    num_base_lots: u64,
+) -> phoenix_rise::core::MarketOrderTicketBuilder {
+    crate::commands::trade::market_order_ticket(
+        authority,
+        trader_account,
+        symbol,
+        side,
+        num_base_lots,
+        true,
+    )
+}
+
+/// Base lots for `position reduce`: a positive whole number of lots no larger
+/// than the open position.
+fn validate_reduce_base_lots(size: f64, position_base_lots: u64) -> Result<u64, VulcanError> {
+    if !size.is_finite() || size <= 0.0 {
+        return Err(VulcanError::validation(
+            "INVALID_REDUCE_SIZE",
+            format!("reduce size must be a positive number of base lots, got {size}"),
+        ));
+    }
+    let num_base_lots = size as u64;
+    if num_base_lots == 0 {
+        return Err(VulcanError::validation(
+            "INVALID_REDUCE_SIZE",
+            format!("reduce size {size} rounds down to 0 base lots"),
+        ));
+    }
+    if num_base_lots > position_base_lots {
+        return Err(VulcanError::validation(
+            "REDUCE_SIZE_EXCEEDS_POSITION",
+            format!(
+                "reduce size {num_base_lots} base lots exceeds the open position of {position_base_lots} base lots; use `position close` to close it fully"
+            ),
+        ));
+    }
+    Ok(num_base_lots)
+}
+
 pub async fn execute_close_inner(
     ctx: &AppContext,
     symbol: &str,
@@ -559,12 +605,7 @@ async fn execute_close_target_inner(
     let mut ixs = if subaccount_index == 0 {
         // Cross-margin: use standard market order
         let trader_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, 0, 0);
-        let ticket = phoenix_rise::core::MarketOrderTicket::builder()
-            .authority(authority)
-            .trader_account(trader_pda)
-            .symbol(symbol)
-            .side(close_side)
-            .num_base_lots(abs_size)
+        let ticket = reduce_only_ticket(authority, trader_pda, symbol, close_side, abs_size)
             .build()
             .map_err(|e| VulcanError::api("BUILD_CLOSE_FAILED", e.to_string()))?;
 
@@ -578,12 +619,7 @@ async fn execute_close_target_inner(
             trader_state.trader_pda_index,
             subaccount_index,
         );
-        let ticket = phoenix_rise::core::MarketOrderTicket::builder()
-            .authority(authority)
-            .trader_account(trader_pda)
-            .symbol(symbol)
-            .side(close_side)
-            .num_base_lots(abs_size)
+        let ticket = reduce_only_ticket(authority, trader_pda, symbol, close_side, abs_size)
             .subaccount_index(subaccount_index)
             .build()
             .map_err(|e| VulcanError::api("BUILD_CLOSE_FAILED", e.to_string()))?;
@@ -687,7 +723,7 @@ pub async fn execute_reduce_inner(
     let is_long = pos.is_long();
     let reduce_side = if is_long { Side::Ask } else { Side::Bid };
     let side_str = if is_long { "Long" } else { "Short" }.to_string();
-    let num_base_lots = size as u64;
+    let num_base_lots = validate_reduce_base_lots(size, pos.abs_base_lots())?;
 
     let (wallet, authority, _) =
         crate::commands::trade::resolve_wallet_and_pda(ctx, Some(&wallet_name)).await?;
@@ -695,12 +731,7 @@ pub async fn execute_reduce_inner(
     let builder = ctx.tx_builder().await?;
     let ixs = if subaccount_index == 0 {
         let trader_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, 0, 0);
-        let ticket = phoenix_rise::core::MarketOrderTicket::builder()
-            .authority(authority)
-            .trader_account(trader_pda)
-            .symbol(symbol)
-            .side(reduce_side)
-            .num_base_lots(num_base_lots)
+        let ticket = reduce_only_ticket(authority, trader_pda, symbol, reduce_side, num_base_lots)
             .build()
             .map_err(|e| VulcanError::api("BUILD_REDUCE_FAILED", e.to_string()))?;
 
@@ -714,12 +745,7 @@ pub async fn execute_reduce_inner(
             trader_state.trader_pda_index,
             subaccount_index,
         );
-        let ticket = phoenix_rise::core::MarketOrderTicket::builder()
-            .authority(authority)
-            .trader_account(trader_pda)
-            .symbol(symbol)
-            .side(reduce_side)
-            .num_base_lots(num_base_lots)
+        let ticket = reduce_only_ticket(authority, trader_pda, symbol, reduce_side, num_base_lots)
             .subaccount_index(subaccount_index)
             .build()
             .map_err(|e| VulcanError::api("BUILD_REDUCE_FAILED", e.to_string()))?;
@@ -928,5 +954,54 @@ pub async fn execute(ctx: &AppContext, cmd: PositionCommand) -> Result<(), Vulca
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phoenix_rise::core::PhoenixTxBuilder;
+    use phoenix_rise::ix::types::OrderFlags;
+
+    #[test]
+    fn close_and_reduce_tickets_are_reduce_only() {
+        // Without the flag a close racing a fill could open the opposite side.
+        let metadata = crate::commands::trader_state::tests::metadata(false);
+        let builder = PhoenixTxBuilder::new(&metadata);
+        let authority = Pubkey::new_from_array([7; 32]);
+        for subaccount_index in [0_u8, 1] {
+            let trader_pda =
+                phoenix_rise::api::TraderKey::derive_pda(&authority, 0, subaccount_index);
+            let ticket = reduce_only_ticket(authority, trader_pda, "SOL", Side::Ask, 5)
+                .subaccount_index(subaccount_index)
+                .build()
+                .expect("ticket builds");
+            let params = ticket
+                .to_params(builder.order_ticket_metadata("SOL").expect("SOL metadata"))
+                .expect("params resolve");
+            assert_eq!(params.order_flags(), OrderFlags::ReduceOnly);
+        }
+    }
+
+    #[test]
+    fn reduce_size_rejects_invalid_sizes() {
+        for size in [f64::NAN, f64::INFINITY, -1.0, 0.0, 0.5] {
+            let err = validate_reduce_base_lots(size, 100).unwrap_err();
+            assert_eq!(err.code, "INVALID_REDUCE_SIZE", "size {size}");
+        }
+    }
+
+    #[test]
+    fn reduce_size_rejects_more_than_the_position() {
+        // Oversized reduce sells through zero into a new position.
+        let err = validate_reduce_base_lots(101.0, 100).unwrap_err();
+        assert_eq!(err.code, "REDUCE_SIZE_EXCEEDS_POSITION");
+        assert!(err.message.contains("100 base lots"));
+    }
+
+    #[test]
+    fn reduce_size_accepts_up_to_the_position() {
+        assert_eq!(validate_reduce_base_lots(100.0, 100).unwrap(), 100);
+        assert_eq!(validate_reduce_base_lots(40.9, 100).unwrap(), 40);
     }
 }

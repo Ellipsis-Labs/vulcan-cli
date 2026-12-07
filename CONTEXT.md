@@ -196,7 +196,7 @@ Route on `.error.category`:
 - `api` - Check Phoenix API state and inspect the message.
 - `network` - Retry with backoff when safe.
 - `rate_limit` - Wait and retry.
-- `tx_failed` - Verify account, position, and order state before retrying. Never blind-retry on-chain transactions.
+- `tx_failed` - Verify account, position, and order state before retrying. Never blind-retry on-chain transactions. `TX_STATUS_UNKNOWN` means the transaction was submitted but its outcome is unconfirmed: the message names the signature; reconcile it on-chain and never resend. Strategy runs pause on it, and resume checks the signature on-chain first (`STRATEGY_TX_RECONCILE_REQUIRED` when it is still unresolved).
 - `dangerous_gate` - Add `acknowledged: true` only after explicit approval.
 - `io` - Check filesystem permissions.
 - `internal` - Report a bug.

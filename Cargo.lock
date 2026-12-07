@@ -7030,6 +7030,7 @@ dependencies = [
  "colored",
  "comfy-table",
  "dirs",
+ "futures",
  "kand",
  "phoenix-rise",
  "proptest",

@@ -438,9 +438,25 @@ pub fn save_state(path: &Path, state: &PaperState) -> Result<(), VulcanError> {
     }
     let text = serde_json::to_string_pretty(state)
         .map_err(|e| VulcanError::internal("PAPER_STATE_SERIALIZE_FAILED", e.to_string()))?;
-    fs::write(path, text)
-        .map_err(|e| VulcanError::io("PAPER_STATE_WRITE_FAILED", e.to_string()))?;
-    set_private_permissions(path);
+    // Write a sibling temp file and rename it over the target so a crash
+    // mid-write never leaves a truncated state file.
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "paper-state.json".to_string());
+    // pid + per-process counter keeps concurrent saves off the same temp file.
+    static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp_path, text) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VulcanError::io("PAPER_STATE_WRITE_FAILED", e.to_string()));
+    }
+    set_private_permissions(&tmp_path);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VulcanError::io("PAPER_STATE_WRITE_FAILED", e.to_string()));
+    }
     Ok(())
 }
 

@@ -13,6 +13,7 @@ clap = { version = "4", features = ["derive"] }
 
 # Async
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time"] }
+futures = "0.3"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

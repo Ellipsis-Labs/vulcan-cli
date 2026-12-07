@@ -336,6 +336,22 @@ pub struct StrategyRunLedger {
     pub pause_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safety_policy: Option<serde_json::Value>,
+    /// Submitted transactions whose outcome could not be confirmed
+    /// (`TX_STATUS_UNKNOWN`). Resume reconciles these on-chain before sending
+    /// anything else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_tx_outcomes: Vec<StrategyUnknownTxOutcome>,
+}
+
+/// A submitted transaction whose landing could not be confirmed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyUnknownTxOutcome {
+    pub tx_signature: String,
+    /// Ledger step the transaction belongs to, when the strategy tracks one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    pub recorded_at: String,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

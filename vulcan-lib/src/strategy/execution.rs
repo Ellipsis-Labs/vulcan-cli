@@ -1,12 +1,15 @@
 //! Shared execution helpers for strategy runners.
 
 use crate::cli::paper::{PaperOrderArgs, PaperOrderTypeArg};
-use crate::commands::{paper, trade};
+use crate::commands::margin::MarginStatusResult;
+use crate::commands::position::PositionListResult;
+use crate::commands::{margin, market, paper, position, trade};
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::paper::PaperSide;
 use crate::strategy::types::{
-    StrategyExecution, StrategyMarginMode, StrategyMarketSnapshot, StrategySide,
+    StrategyAccountHealth, StrategyExecution, StrategyMarginMode, StrategyMarketSnapshot,
+    StrategyPositionSnapshot, StrategySide,
 };
 use phoenix_rise::ix::types::Side;
 
@@ -192,4 +195,130 @@ pub(crate) async fn base_lots_to_tokens(
         VulcanError::validation("UNKNOWN_MARKET", format!("Unknown market: {}", symbol))
     })?;
     Ok(base_lots / 10f64.powi(market.base_lots_decimals as i32))
+}
+
+/// Market snapshot for a strategy tick from one market-view request.
+pub(crate) async fn market_snapshot(
+    ctx: &AppContext,
+    symbol: &str,
+) -> Result<StrategyMarketSnapshot, VulcanError> {
+    let stats = market::fetch_market_stats(ctx, symbol).await?;
+    let (mark_price, mid_price) = market::mark_and_mid_price(&stats, symbol)?;
+    Ok(StrategyMarketSnapshot {
+        mark_price,
+        mid_price,
+        funding_rate: stats.market.current_funding_rate_percentage / 100.0,
+    })
+}
+
+/// Live position and account health for `symbol` from one trader-state
+/// bundle fetch.
+pub(crate) async fn live_account_snapshot(
+    ctx: &AppContext,
+    symbol: &str,
+    fallback_mark: f64,
+) -> Result<(StrategyPositionSnapshot, StrategyAccountHealth), VulcanError> {
+    let (bundle, _) = position::get_all_trader_state_bundle(ctx).await?;
+    let cross = bundle
+        .views
+        .iter()
+        .find(|view| view.trader_subaccount_index == 0)
+        .ok_or_else(|| {
+            VulcanError::api(
+                "NO_TRADER_ACCOUNT",
+                "No registered trader account found. Use 'vulcan account register' first.",
+            )
+        })?;
+    let margin = margin::project_margin_status(cross);
+    let positions = position::project_positions(&bundle.views);
+    Ok(project_live_account_snapshot(
+        &margin,
+        &positions,
+        symbol,
+        fallback_mark,
+    ))
+}
+
+fn project_live_account_snapshot(
+    margin: &MarginStatusResult,
+    positions: &PositionListResult,
+    symbol: &str,
+    fallback_mark: f64,
+) -> (StrategyPositionSnapshot, StrategyAccountHealth) {
+    let equity = parse_f64(&margin.effective_collateral);
+    let symbol_upper = symbol.to_ascii_uppercase();
+    let position = positions
+        .positions
+        .iter()
+        .find(|position| {
+            position
+                .symbol
+                .split_whitespace()
+                .next()
+                .unwrap_or(position.symbol.as_str())
+                .eq_ignore_ascii_case(&symbol_upper)
+        })
+        .map(|position| {
+            let size_tokens = parse_f64(&position.size).unwrap_or(0.0).abs();
+            let mark_resolved = parse_f64(&position.mark_price).unwrap_or(fallback_mark);
+            let notional_usdc = size_tokens * mark_resolved;
+            let exposure_ratio = equity
+                .filter(|equity| equity.abs() >= f64::EPSILON)
+                .map(|equity| notional_usdc / equity)
+                .unwrap_or_default();
+            let entry_price = parse_f64(&position.entry_price);
+            let liquidation_price = parse_f64(&position.liquidation_price);
+            let distance_to_liq_bps = liquidation_price.and_then(|liq| {
+                if mark_resolved.abs() < f64::EPSILON || liq.abs() < f64::EPSILON {
+                    return None;
+                }
+                let is_long = position.side.eq_ignore_ascii_case("long")
+                    || position.side.eq_ignore_ascii_case("buy");
+                // Long: safer when mark > liq. Short: safer when mark < liq.
+                let signed = if is_long {
+                    (mark_resolved - liq) / mark_resolved
+                } else {
+                    (liq - mark_resolved) / mark_resolved
+                };
+                Some(signed * 10_000.0)
+            });
+            let unrealized_pnl_pct = parse_f64(
+                &position
+                    .unrealized_pnl_pct
+                    .trim_end_matches('%')
+                    .replace(',', ""),
+            );
+            StrategyPositionSnapshot {
+                side: Some(position.side.clone()),
+                size_tokens,
+                size_lots: None,
+                mark_price: Some(mark_resolved),
+                notional_usdc,
+                unrealized_pnl: parse_f64(&position.unrealized_pnl).unwrap_or(0.0),
+                exposure_ratio,
+                entry_price,
+                liquidation_price,
+                distance_to_liq_bps,
+                unrealized_pnl_pct,
+                initial_margin_usdc: parse_f64(&position.initial_margin),
+                maintenance_margin_usdc: parse_f64(&position.maintenance_margin),
+                leverage: Some(exposure_ratio),
+            }
+        })
+        .unwrap_or_default();
+    let health = StrategyAccountHealth {
+        equity,
+        collateral: Some(margin.collateral_balance.clone()),
+        available_balance: Some(margin.available_to_withdraw.clone()),
+        risk_state: Some(margin.risk_state.clone()),
+    };
+    (position, health)
+}
+
+pub(crate) fn parse_f64(value: &str) -> Option<f64> {
+    let cleaned: String = value
+        .chars()
+        .filter(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'))
+        .collect();
+    cleaned.parse::<f64>().ok()
 }
