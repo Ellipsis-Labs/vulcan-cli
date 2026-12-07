@@ -68,7 +68,7 @@ Phoenix API auth is separate from wallet unlock. It improves authenticated reads
 
 1. All dangerous operations require explicit approval: `acknowledged: true` through MCP or `--yes` through CLI.
 2. Always call `vulcan_market_info` before using base-lot `size`.
-3. Always call `vulcan_margin_status` before opening positions.
+3. Always call `vulcan_margin_status` before opening positions. Collateral can be USDC or spot assets such as SOL: judge buying power from `effective_collateral`, not the USDC-only `collateral_balance`, and treat `available_to_withdraw` as USDC only.
 4. Always call `vulcan_position_list` before trading.
 5. Never guess lot sizes.
 6. Report every execution event and transaction signature immediately.

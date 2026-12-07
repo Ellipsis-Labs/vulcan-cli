@@ -24,7 +24,9 @@ Use this skill for:
 vulcan_margin_status → {}
 ```
 
-Key fields: collateral, total_unrealized_pnl, risk_state, available_to_withdraw.
+Key fields: collateral_balance, effective_collateral, spot_collateral_value, spot_collaterals, total_unrealized_pnl, risk_state, available_to_withdraw.
+
+`collateral_balance` is USDC only. Spot collateral (for example SOL) counts toward `effective_collateral` at a discount and is listed in `spot_collaterals` with its token balance, USD value, and margin value. A spot asset with `priced: false` adds no margin, and positions then show a liquidation price of `-1` (unknown).
 
 ## Deposit USDC
 
@@ -40,7 +42,7 @@ Prerequisite: wallet must have USDC. Check with `vulcan_wallet_balance`.
 vulcan_margin_withdraw → { amount: 50.0, acknowledged: true }
 ```
 
-Check `available_to_withdraw` from `vulcan_margin_status` first. Cannot withdraw if it would put account into HighRisk state.
+Check `available_to_withdraw` from `vulcan_margin_status` first. It is USDC only: spot collateral backs margin but never raises the USDC you can withdraw. Cannot withdraw if it would put account into HighRisk state.
 
 ## Transfer Between Subaccounts
 

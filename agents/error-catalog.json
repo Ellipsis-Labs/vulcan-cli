@@ -18,7 +18,55 @@
     },
     "ACCESS_CODE_REMOVED": {
       "category": "validation",
-      "recovery": "Access and invite codes are no longer supported. Pass referral_code, or omit it to register with the default referral code"
+      "recovery": "Access and invite codes are no longer supported. Pass referral_code if you have one, or omit it to register through builder onboarding"
+    },
+    "INVALID_MAX_POSITIONS": {
+      "category": "validation",
+      "recovery": "Pass max_positions between 32 and 128, or omit it for the 128-position default"
+    },
+    "INVALID_TRADER_AUTHORITY": {
+      "category": "validation",
+      "recovery": "Pass trader_authority as a base58 Solana public key, or omit it to register the active wallet"
+    },
+    "REFERRAL_REQUIRES_WALLET_AUTHORITY": {
+      "category": "validation",
+      "recovery": "A referral code registers only the active wallet. Drop trader_authority, or drop referral_code to use builder onboarding"
+    },
+    "BUILD_REGISTER_IXS_FAILED": {
+      "category": "api",
+      "recovery": "Phoenix could not build the onboarding instructions. Check `vulcan status`, then retry registration"
+    },
+    "SEND_REGISTER_IXS_FAILED": {
+      "category": "api",
+      "recovery": "Phoenix rejected the onboarding transaction. Run `vulcan account info` to see whether registration landed before retrying"
+    },
+    "REGISTER_API_MISMATCH": {
+      "category": "api",
+      "recovery": "The onboarding API returned instructions that differ from the RegisterTrader/OnboardTraderDelegated pair Vulcan builds for this trader, fee payer and max positions (or an unbounded compute-budget fee), so nothing was signed. Retry once; if it persists, do not retry and report it"
+    },
+    "REGISTER_API_UNEXPECTED_INSTRUCTION": {
+      "category": "api",
+      "recovery": "The onboarding API returned an instruction beyond the expected onboarding instructions, so nothing was signed. Do not retry; report it"
+    },
+    "MARKET_METADATA_HYDRATION_FAILED": {
+      "category": "api",
+      "recovery": "Vulcan could not load a market's price data, or the index price for a spot-collateral pricing market. Spot collateral is never valued at the mark price, so margin was not computed. Retry shortly; check `vulcan status` if it persists"
+    },
+    "SPOT_ORACLE_REFRESH_FAILED": {
+      "category": "api",
+      "recovery": "The trader holds spot collateral priced by its own oracle (or unknown to cached metadata), and Vulcan could not fetch live collateral prices. Margin is never computed from cached oracle prices. Retry shortly; check `vulcan status` if it persists"
+    },
+    "SPOT_COLLATERAL_ASSET_UNKNOWN": {
+      "category": "api",
+      "recovery": "The trader holds a spot collateral asset missing from Phoenix's live collateral registry, so it cannot be valued and margin was not computed. Retry once; if it persists, report it"
+    },
+    "SPOT_COLLATERAL_METADATA_INVALID": {
+      "category": "api",
+      "recovery": "Phoenix returned spot collateral metadata Vulcan cannot apply. Retry; spot collateral is unpriced until it succeeds"
+    },
+    "TX_SERIALIZE_FAILED": {
+      "category": "internal",
+      "recovery": "Vulcan could not encode the transaction. Report a bug"
     },
     "NOT_IMPLEMENTED": {
       "category": "validation",

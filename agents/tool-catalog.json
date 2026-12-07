@@ -1121,7 +1121,7 @@
       "name": "vulcan_account_register",
       "command": "vulcan account register",
       "group": "account",
-      "description": "Register and onboard a trader account via /v1/referral/activate-tx. Omit referral_code to register with the default code.",
+      "description": "Register and onboard the cross-margin trader account. Without referral_code, uses Phoenix builder onboarding (build-register-ixs / send-register-ixs): the active wallet pays fees and rent and the trader authority does not sign. With referral_code, uses /v1/referral/activate-tx.",
       "auth_required": true,
       "dangerous": true,
       "parameters": [
@@ -1129,7 +1129,19 @@
           "name": "referral_code",
           "type": "string",
           "required": false,
-          "description": "Referral code (optional; the default code is used when omitted)"
+          "description": "Referral code (optional). When omitted, registers through builder onboarding with no referral code."
+        },
+        {
+          "name": "max_positions",
+          "type": "integer",
+          "required": false,
+          "description": "Max positions for the cross-margin trader account (default 128)"
+        },
+        {
+          "name": "trader_authority",
+          "type": "string",
+          "required": false,
+          "description": "Trader authority pubkey to register (default: active wallet). May be off-curve, such as a PDA; the active wallet pays. Not supported with referral_code."
         },
         {
           "name": "acknowledged",

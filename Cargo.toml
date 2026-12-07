@@ -6,7 +6,7 @@ resolver = "2"
 vulcan-lib = { path = "vulcan-lib" }
 
 # Rise SDK
-phoenix-rise = "0.3.1"
+phoenix-rise = "0.17.0"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -42,6 +42,9 @@ solana-keychain = { version = "1.4", default-features = false, features = [
 solana-pubkey = { version = "3", features = ["curve25519"] }
 solana-instruction = { version = "3", default-features = false, features = ["std"] }
 solana-rpc-client = "3"
+# phoenix-rise >= 0.17 builds on the v4 RPC client; Rise helpers that take an
+# RpcClient need this one.
+solana-rpc-client-v4 = { package = "solana-rpc-client", version = ">=4.2.2, <4.4" }
 solana-rpc-client-api = "3"
 solana-commitment-config = "3"
 solana-compute-budget-interface = "3"
@@ -55,6 +58,7 @@ zeroize = { version = "1", features = ["derive"] }
 # Encoding
 bs58 = "0.5"
 base64 = "0.22"
+bincode = "1.3"
 
 # Output
 comfy-table = "7"

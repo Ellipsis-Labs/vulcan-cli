@@ -59,7 +59,7 @@ where
         }
         WatchKind::Orderbook(symbol) => {
             let (mut rx, _handle) = client
-                .subscribe_to_orderbook(symbol)
+                .subscribe_to_l2_book(symbol)
                 .map_err(|e| VulcanError::api("WS_SUBSCRIBE_FAILED", e.to_string()))?;
 
             while let Some(_msg) = rx.recv().await {

@@ -72,15 +72,16 @@ State the basis for any "win rate" figure — currently open-position win rate f
 
 - `margin` (cross subaccount 0):
   - `collateral_balance` — USDC parked in cross.
-  - `effective_collateral` — collateral + discounted uPnL + unsettled funding.
-  - `portfolio_value` — collateral + uPnL (cross only).
+  - `effective_collateral` — USDC + discounted spot collateral + discounted uPnL + unsettled funding.
+  - `spot_collateral_value`, `spot_collaterals[]` — non-USDC collateral such as SOL (`symbol`, `balance` in tokens, `value_usd`, `collateral_value_usd`, `retained_bps`, `priced`). A trader with 0 USDC can still trade against spot collateral.
+  - `portfolio_value` — collateral + spot notional + uPnL (cross only).
   - `unrealized_pnl`, `initial_margin`, `maintenance_margin`.
   - `risk_state` (Safe / AtRisk / Cancellable / Liquidatable / BackstopLiquidatable / HighRisk).
   - `risk_tier`.
-  - `available_to_withdraw`.
+  - `available_to_withdraw` — USDC only; spot collateral never adds to it.
   - `num_positions`, `num_open_orders`.
 - `totals` (cross + every isolated):
-  - `total_collateral`, `total_account_value`, `total_unrealized_pnl`, `num_subaccounts`.
+  - `total_collateral` (USDC), `total_spot_collateral_value`, `total_account_value`, `total_unrealized_pnl`, `num_subaccounts`.
   - **Always prefer `total_account_value` over cross-only `portfolio_value`** when reporting "account value" — otherwise collateral parked in isolated subaccounts is invisible.
 - `isolated_subaccounts[]`:
   - `subaccount_index`, `symbol`, `collateral_balance`, `effective_collateral`, `portfolio_value`, `unrealized_pnl`, `initial_margin`, `maintenance_margin`.

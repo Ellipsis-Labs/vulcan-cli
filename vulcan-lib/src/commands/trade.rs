@@ -443,7 +443,7 @@ pub(crate) async fn sdk_trader_for_isolated_builder(
 ) -> Result<Trader, VulcanError> {
     let state =
         crate::commands::trader_state::fetch_trader_state_snapshot(ctx, &authority, 0).await?;
-    Ok(state.to_sdk_trader_for_isolated_builder(authority))
+    Ok(state.to_sdk_trader_for_isolated_builder())
 }
 
 pub fn bracket_leg_orders(
@@ -1083,7 +1083,7 @@ pub async fn execute_market_order_inner(
             .num_base_lots(num_base_lots);
 
         if let Some(bracket) = bracket {
-            let rpc_client = Arc::new(ctx.rpc_client_async());
+            let rpc_client = Arc::new(ctx.rise_rpc_client_async());
             ticket_builder = ticket_builder.bracket_leg_ticket(
                 phoenix_rise::core::BracketLegTicket::new(rpc_client, bracket),
             );
@@ -1257,7 +1257,7 @@ pub async fn execute_limit_order_inner(
             }
 
             if let Some(bracket) = bracket {
-                let rpc_client = Arc::new(ctx.rpc_client_async());
+                let rpc_client = Arc::new(ctx.rise_rpc_client_async());
                 ticket_builder = ticket_builder.bracket_leg_ticket(
                     phoenix_rise::core::BracketLegTicket::new(rpc_client, bracket),
                 );
@@ -1344,7 +1344,7 @@ pub async fn execute_limit_order_inner(
         }
 
         if let Some(bracket) = bracket {
-            let rpc_client = Arc::new(ctx.rpc_client_async());
+            let rpc_client = Arc::new(ctx.rise_rpc_client_async());
             ticket_builder = ticket_builder.bracket_leg_ticket(
                 phoenix_rise::core::BracketLegTicket::new(rpc_client, bracket),
             );
@@ -1417,7 +1417,7 @@ pub async fn execute_multi_limit_order_inner(
         // single transaction. `slide` is ignored on this path (the per-leg
         // limit ix is post-only by default and Phoenix's limit builder does
         // not expose a slide option).
-        let rpc_client = Arc::new(ctx.rpc_client_async());
+        let rpc_client = Arc::new(ctx.rise_rpc_client_async());
         let mut all_ixs: Vec<solana_sdk::instruction::Instruction> = Vec::new();
         for (legs, side) in [(&bids, Side::Bid), (&asks, Side::Ask)] {
             for leg in legs.iter() {
@@ -2186,6 +2186,9 @@ pub async fn execute_cancel_tpsl_inner(
         if !cond_ixs.is_empty() {
             cond_ixs
         } else {
+            // Legacy stop-loss accounts predate conditional orders; the
+            // conditional-order cancel above cannot close them, so this
+            // deprecated builder stays until no legacy accounts remain.
             let builder = ctx.tx_builder().await?;
             let mut ixs = Vec::new();
             if cancel_tp {
@@ -2194,6 +2197,7 @@ pub async fn execute_cancel_tpsl_inner(
                 } else {
                     phoenix_rise::ix::types::Direction::LessThan
                 };
+                #[allow(deprecated)]
                 let tp_ixs = builder
                     .build_cancel_bracket_leg(authority, trader_pda, &symbol_upper, tp_direction)
                     .map_err(|e| VulcanError::api("BUILD_CANCEL_TP_FAILED", e.to_string()))?;
@@ -2205,6 +2209,7 @@ pub async fn execute_cancel_tpsl_inner(
                 } else {
                     phoenix_rise::ix::types::Direction::GreaterThan
                 };
+                #[allow(deprecated)]
                 let sl_ixs = builder
                     .build_cancel_bracket_leg(authority, trader_pda, &symbol_upper, sl_direction)
                     .map_err(|e| VulcanError::api("BUILD_CANCEL_SL_FAILED", e.to_string()))?;

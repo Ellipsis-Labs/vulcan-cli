@@ -1,6 +1,7 @@
 //! Margin command execution.
 
 use crate::cli::margin::MarginCommand;
+use crate::commands::trader_state::SpotCollateralBalance;
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::output::{render_success, TableRenderable};
@@ -19,9 +20,15 @@ pub struct MarginStatusResult {
     pub maintenance_margin: String,
     pub risk_state: String,
     pub risk_tier: String,
+    /// Most USDC withdrawable now. Spot collateral counts toward the margin
+    /// check but never raises the USDC payout.
     pub available_to_withdraw: String,
     pub num_positions: usize,
     pub num_open_orders: usize,
+    /// Discounted value of spot collateral counted in `effective_collateral`.
+    pub spot_collateral_value: String,
+    /// Spot collateral (such as native SOL) held alongside USDC.
+    pub spot_collaterals: Vec<SpotCollateralBalance>,
 }
 
 impl TableRenderable for MarginStatusResult {
@@ -36,6 +43,7 @@ impl TableRenderable for MarginStatusResult {
         println!("  Risk state: {}", self.risk_state);
         println!("  Risk tier: {}", self.risk_tier);
         println!("  Available to withdraw: {}", self.available_to_withdraw);
+        render_spot_collaterals(&self.spot_collaterals);
         println!("  Open positions: {}", self.num_positions);
         println!("  Open orders: {}", self.num_open_orders);
     }
@@ -174,17 +182,6 @@ pub async fn execute_status_inner(ctx: &AppContext) -> Result<MarginStatusResult
 pub(crate) fn project_margin_status(
     trader: &crate::commands::trader_state::ComputedTraderView,
 ) -> MarginStatusResult {
-    let eff_for_w: f64 = trader
-        .effective_collateral_for_withdrawals
-        .ui
-        .parse()
-        .unwrap_or(0.0);
-    let im_for_w: f64 = trader
-        .initial_margin_for_withdrawals
-        .ui
-        .parse()
-        .unwrap_or(0.0);
-    let available_to_withdraw = format!("{:.6}", (eff_for_w - im_for_w).max(0.0));
     MarginStatusResult {
         collateral_balance: trader.collateral_balance.ui.clone(),
         effective_collateral: trader.effective_collateral.ui.clone(),
@@ -194,9 +191,28 @@ pub(crate) fn project_margin_status(
         maintenance_margin: trader.maintenance_margin.ui.clone(),
         risk_state: trader.risk_state.clone(),
         risk_tier: trader.risk_tier.clone(),
-        available_to_withdraw,
+        available_to_withdraw: trader.withdrawable_quote_collateral.ui.clone(),
         num_positions: trader.positions.len(),
         num_open_orders: trader.num_open_limit_orders + trader.num_open_conditional_orders,
+        spot_collateral_value: trader.spot_collateral_value.ui.clone(),
+        spot_collaterals: trader.spot_collaterals.clone(),
+    }
+}
+
+/// Print spot collateral rows under a table view; prints nothing when empty.
+pub(crate) fn render_spot_collaterals(spot_collaterals: &[SpotCollateralBalance]) {
+    for spot in spot_collaterals {
+        if spot.priced {
+            println!(
+                "  Spot collateral {}: {} (value ${}, counts ${} toward margin)",
+                spot.symbol, spot.balance, spot.value_usd, spot.collateral_value_usd
+            );
+        } else {
+            println!(
+                "  Spot collateral {}: {} (no price; counts $0 toward margin)",
+                spot.symbol, spot.balance
+            );
+        }
     }
 }
 

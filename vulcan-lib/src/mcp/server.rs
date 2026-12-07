@@ -765,9 +765,21 @@ impl VulcanMcpServer {
                         "Access and invite codes are no longer supported. Pass referral_code, or omit it to register via builder onboarding.",
                     ));
                 }
-                let referral_code = arg_str_opt(args, "referral_code");
-                let result =
-                    commands::account::execute_register_inner(&self.ctx, referral_code).await?;
+                let max_positions = match arg_u64_opt(args, "max_positions") {
+                    Some(value) => Some(u32::try_from(value).map_err(|_| {
+                        crate::error::VulcanError::validation(
+                            "INVALID_MAX_POSITIONS",
+                            format!("max_positions must be between 32 and 128, got {value}"),
+                        )
+                    })?),
+                    None => None,
+                };
+                let options = commands::account::RegisterOptions {
+                    referral_code: arg_str_opt(args, "referral_code"),
+                    max_positions,
+                    trader_authority: arg_str_opt(args, "trader_authority"),
+                };
+                let result = commands::account::execute_register_inner(&self.ctx, options).await?;
                 Ok(serde_json::to_value(result).unwrap())
             }
 

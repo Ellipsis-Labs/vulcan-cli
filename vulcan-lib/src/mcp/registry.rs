@@ -893,13 +893,15 @@ pub static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "vulcan_account_register",
-        description: "Register and onboard a trader account via /v1/referral/activate-tx. Omit referral_code to register with the default code.",
+        description: "Register and onboard the cross-margin trader account. Without referral_code, uses Phoenix builder onboarding (build-register-ixs / send-register-ixs): the active wallet pays fees and rent and the trader authority does not sign. With referral_code, uses /v1/referral/activate-tx.",
         group: "account",
         dangerous: true,
         schema: || json!({
             "type": "object",
             "properties": {
-                "referral_code": { "type": "string", "description": "Referral code (optional; the default code is used when omitted)" },
+                "referral_code": { "type": "string", "description": "Referral code (optional). When omitted, registers through builder onboarding with no referral code." },
+                "max_positions": { "type": "integer", "minimum": 32, "maximum": 128, "description": "Max positions for the cross-margin trader account (default 128)" },
+                "trader_authority": { "type": "string", "description": "Trader authority pubkey to register (default: active wallet). May be off-curve, such as a PDA; the active wallet pays. Not supported with referral_code." },
                 "acknowledged": { "type": "boolean", "description": "Must be true to execute" }
             },
             "required": ["acknowledged"],

@@ -570,11 +570,20 @@ async fn maybe_register_trader(
 
     println!();
     println!("  If you have a referral code, enter it now.");
-    println!("  Press Enter to skip and register without a code.");
+    println!("  Press Enter to skip: Vulcan then registers through Phoenix builder");
+    println!("  onboarding, which needs no code.");
     let code = prompt("  Referral code (optional): ")?;
     let referral_code = if code.is_empty() { None } else { Some(code) };
 
-    let result = account::execute_register_wallet_inner(ctx, &wallet_name, referral_code).await?;
+    let result = account::execute_register_wallet_inner(
+        ctx,
+        &wallet_name,
+        account::RegisterOptions {
+            referral_code,
+            ..Default::default()
+        },
+    )
+    .await?;
     println!("  ✓ Trader account registered");
     println!("    Trader PDA: {}", result.trader_pda);
     if let Some(sig) = result.tx_signature {

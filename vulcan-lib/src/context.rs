@@ -13,7 +13,7 @@ use phoenix_rise::accounts::perp_asset_map::{
 use phoenix_rise::api::{PhoenixHttpClient, PhoenixMetadata};
 use phoenix_rise::core::PhoenixTxBuilder;
 use phoenix_rise::math::{BasisPoints, LeverageTier, LeverageTiers, PerpAssetMetadata};
-use phoenix_rise::types::prelude::ExchangeSnapshotView;
+use phoenix_rise::types::prelude::{CollateralAssetsResponse, ExchangeSnapshotView};
 use serde::{Deserialize, Serialize};
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
@@ -173,9 +173,26 @@ impl AppContext {
         self.metadata
             .get_or_try_init(|| async {
                 let exchange = self.exchange_snapshot().await?;
-                let view: phoenix_rise::api::ExchangeView =
-                    exchange.into_exchange_response().into();
-                Ok(PhoenixMetadata::new(view))
+                let mut metadata = metadata_from_snapshot(exchange)?;
+                if metadata.spot_collateral_params().is_empty() {
+                    // Snapshots from servers (or caches) that predate spot
+                    // collateral omit the registry. Without it, native SOL and
+                    // other collateral would count as zero.
+                    match self.http_client.collateral().get_assets().await {
+                        Ok(assets) => {
+                            metadata.apply_spot_collaterals(assets).map_err(|e| {
+                                crate::error::VulcanError::api(
+                                    "SPOT_COLLATERAL_METADATA_INVALID",
+                                    e,
+                                )
+                            })?;
+                        }
+                        Err(err) => {
+                            tracing::warn!("spot collateral registry unavailable: {err}");
+                        }
+                    }
+                }
+                Ok(metadata)
             })
             .await
     }
@@ -215,11 +232,48 @@ impl AppContext {
         }
     }
 
+    /// Fetch the spot collateral registry live, bypassing both the metadata
+    /// `OnceCell` and the disk snapshot cache. Oracle-priced collateral
+    /// carries its price in the registry, so cached copies can be hours old.
+    pub(crate) async fn fetch_live_spot_collaterals(
+        &self,
+    ) -> Result<CollateralAssetsResponse, crate::error::VulcanError> {
+        let mut snapshot = self
+            .http_client
+            .get_exchange_snapshot()
+            .await
+            .map_err(|e| {
+                crate::error::VulcanError::api("SPOT_ORACLE_REFRESH_FAILED", e.to_string())
+            })?;
+        if let Err(err) = store_cached_exchange_snapshot(
+            &self.vulcan_dir,
+            &self.config.network.api_url,
+            &snapshot,
+        ) {
+            tracing::warn!("exchange snapshot cache write failed: {}", err.message);
+        }
+        if !snapshot.spot_collaterals.is_empty() {
+            return Ok(CollateralAssetsResponse {
+                slot: Some(snapshot.slot.into()),
+                assets: std::mem::take(&mut snapshot.spot_collaterals),
+            });
+        }
+        // Snapshots from servers that predate spot collateral omit the registry.
+        self.http_client
+            .collateral()
+            .get_assets()
+            .await
+            .map_err(|e| {
+                crate::error::VulcanError::api("SPOT_ORACLE_REFRESH_FAILED", e.to_string())
+            })
+    }
+
     /// Hydrate SDK margin metadata from the on-chain PerpAssetMap.
     ///
     /// The exchange snapshot carries ix-building keys/configs. PerpAssetMap
     /// carries live mark prices and on-chain risk params, so this is a robust
-    /// fallback when API mark-price hydration is unavailable.
+    /// fallback when API mark-price hydration is unavailable. It sets no index
+    /// prices: see [`apply_rpc_perp_metadata`].
     pub(crate) async fn hydrate_metadata_from_perp_asset_map_rpc(
         &self,
         metadata: &mut PhoenixMetadata,
@@ -247,9 +301,7 @@ impl AppContext {
             }
             let symbol = entry.symbol.as_str();
             let perp_metadata = perp_asset_metadata_from_account(symbol, &entry.metadata)?;
-            metadata
-                .all_perp_asset_metadata_mut()
-                .insert(symbol.to_ascii_uppercase(), perp_metadata);
+            apply_rpc_perp_metadata(metadata, perp_metadata);
         }
 
         Ok(())
@@ -266,6 +318,17 @@ impl AppContext {
     /// irreversible. `finalized` (~12s) is overkill for tx confirmation.
     pub fn rpc_client(&self) -> solana_rpc_client::rpc_client::RpcClient {
         solana_rpc_client::rpc_client::RpcClient::new_with_commitment(
+            self.config.network.rpc_url.clone(),
+            CommitmentConfig::confirmed(),
+        )
+    }
+
+    /// Async RPC client of the major version `phoenix-rise` builds on, for Rise
+    /// helpers that take an `RpcClient` (bracket legs, onboarding status).
+    pub fn rise_rpc_client_async(
+        &self,
+    ) -> solana_rpc_client_v4::nonblocking::rpc_client::RpcClient {
+        solana_rpc_client_v4::nonblocking::rpc_client::RpcClient::new_with_commitment(
             self.config.network.rpc_url.clone(),
             CommitmentConfig::confirmed(),
         )
@@ -313,6 +376,26 @@ impl AppContext {
             CommitmentConfig::confirmed(),
         )
     }
+}
+
+/// Exchange metadata from a snapshot, keeping its spot collateral registry
+/// (configs, caps and discounts) that the plain `ExchangeView` conversion drops.
+fn metadata_from_snapshot(
+    mut snapshot: ExchangeSnapshotView,
+) -> Result<PhoenixMetadata, crate::error::VulcanError> {
+    let spot_collaterals = std::mem::take(&mut snapshot.spot_collaterals);
+    let slot = snapshot.slot;
+    let view: phoenix_rise::api::ExchangeView = snapshot.into_exchange_response().into();
+    let mut metadata = PhoenixMetadata::new(view);
+    if !spot_collaterals.is_empty() {
+        metadata
+            .apply_spot_collaterals(CollateralAssetsResponse {
+                slot: Some(slot.into()),
+                assets: spot_collaterals,
+            })
+            .map_err(|e| crate::error::VulcanError::api("SPOT_COLLATERAL_METADATA_INVALID", e))?;
+    }
+    Ok(metadata)
 }
 
 fn exchange_cache_dir(vulcan_dir: &Path) -> PathBuf {
@@ -368,6 +451,25 @@ fn store_cached_exchange_snapshot(
     .map_err(|e| crate::error::VulcanError::config("CACHE_WRITE_FAILED", e.to_string()))?;
     std::fs::write(exchange_snapshot_cache_path(vulcan_dir), payload)
         .map_err(|e| crate::error::VulcanError::config("CACHE_WRITE_FAILED", e.to_string()))
+}
+
+/// Store account-derived perp metadata without touching index prices.
+///
+/// Rise values perp-priced spot collateral at the index price, a median over
+/// the market's non-divergent oracles that the PerpAssetMap does not store.
+/// The mark price must never stand in for it, so a pricing market hydrated
+/// only from RPC keeps whatever index price it already had, or none, and
+/// callers fail closed on a missing one.
+pub(crate) fn apply_rpc_perp_metadata(
+    metadata: &mut PhoenixMetadata,
+    mut perp_metadata: PerpAssetMetadata,
+) {
+    if let Some(config) = metadata.get_market(&perp_metadata.symbol) {
+        perp_metadata.symbol = config.symbol.clone();
+    }
+    metadata
+        .all_perp_asset_metadata_mut()
+        .insert(perp_metadata.symbol.clone(), perp_metadata);
 }
 
 fn perp_asset_metadata_from_account(
@@ -453,7 +555,7 @@ fn u16_checked(value: u64, field: &str) -> Result<u16, crate::error::VulcanError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phoenix_rise::types::prelude::{AuthoritySet, ExchangeStateSnapshot};
+    use phoenix_rise::types::prelude::{AuthoritySet, ExchangeRunningState, ExchangeStateSnapshot};
 
     fn snapshot_fixture(slot: u64) -> ExchangeSnapshotView {
         ExchangeSnapshotView {
@@ -485,8 +587,11 @@ mod tests {
                 exchange_status_features: Vec::new(),
                 active: true,
                 gated: false,
+                pending_withdraw_throttle_replenishment: 0_u64.into(),
+                running_state: ExchangeRunningState::Active,
             },
             markets: Vec::new(),
+            spot_collaterals: Vec::new(),
         }
     }
 

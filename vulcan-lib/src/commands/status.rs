@@ -49,7 +49,10 @@ pub struct TraderStatus {
     pub ok: bool,
     pub registered: bool,
     pub trader_key: Option<String>,
+    /// USDC collateral of the cross-margin subaccount.
     pub collateral: Option<String>,
+    /// Spot collateral (such as native SOL) of the cross-margin subaccount.
+    pub spot_collaterals: Vec<crate::commands::trader_state::SpotCollateralBalance>,
     pub error: Option<String>,
 }
 
@@ -238,6 +241,7 @@ pub async fn execute_inner(ctx: &AppContext) -> Result<StatusReport, VulcanError
                                 registered: true,
                                 trader_key: Some(t.trader_key.clone()),
                                 collateral: Some(t.collateral_balance.ui.clone()),
+                                spot_collaterals: t.spot_collaterals.clone(),
                                 error: None,
                             },
                             None => TraderStatus {
@@ -245,6 +249,7 @@ pub async fn execute_inner(ctx: &AppContext) -> Result<StatusReport, VulcanError
                                 registered: false,
                                 trader_key: None,
                                 collateral: None,
+                                spot_collaterals: Vec::new(),
                                 error: None,
                             },
                         }
@@ -254,6 +259,7 @@ pub async fn execute_inner(ctx: &AppContext) -> Result<StatusReport, VulcanError
                         registered: false,
                         trader_key: None,
                         collateral: None,
+                        spot_collaterals: Vec::new(),
                         error: Some(e.to_string()),
                     },
                 }
@@ -263,6 +269,7 @@ pub async fn execute_inner(ctx: &AppContext) -> Result<StatusReport, VulcanError
                 registered: false,
                 trader_key: None,
                 collateral: None,
+                spot_collaterals: Vec::new(),
                 error: Some("Invalid public key".to_string()),
             },
         }
@@ -272,6 +279,7 @@ pub async fn execute_inner(ctx: &AppContext) -> Result<StatusReport, VulcanError
             registered: false,
             trader_key: None,
             collateral: None,
+            spot_collaterals: Vec::new(),
             error: Some("No wallet configured".to_string()),
         }
     };

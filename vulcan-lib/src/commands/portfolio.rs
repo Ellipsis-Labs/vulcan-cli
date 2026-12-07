@@ -87,12 +87,17 @@ pub struct IsolatedSubaccountSummary {
     pub unrealized_pnl: String,
     pub initial_margin: String,
     pub maintenance_margin: String,
+    /// Spot collateral (such as native SOL) held by this subaccount.
+    pub spot_collaterals: Vec<crate::commands::trader_state::SpotCollateralBalance>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountTotals {
-    /// Sum of `collateral_balance` across cross and every isolated subaccount.
+    /// Sum of `collateral_balance` (USDC only) across cross and every
+    /// isolated subaccount.
     pub total_collateral: String,
+    /// Sum of discounted spot collateral value counted toward margin.
+    pub total_spot_collateral_value: String,
     /// Sum of `portfolio_value` (collateral + unrealized PnL) across cross and
     /// every isolated subaccount. This is the "true" account value.
     pub total_account_value: String,
@@ -217,6 +222,7 @@ fn collect_isolated_subaccounts(
             unrealized_pnl: t.unrealized_pnl.ui.clone(),
             initial_margin: t.initial_margin.ui.clone(),
             maintenance_margin: t.maintenance_margin.ui.clone(),
+            spot_collaterals: t.spot_collaterals.clone(),
         });
     }
     out
@@ -226,13 +232,16 @@ fn compute_totals(traders: &[crate::commands::trader_state::ComputedTraderView])
     let mut total_collateral = 0_i128;
     let mut total_account_value = 0_i128;
     let mut total_unrealized_pnl = 0_i128;
+    let mut total_spot_collateral_value = 0_i128;
     for t in traders {
         total_collateral += decimal_to_6dp(&t.collateral_balance);
+        total_spot_collateral_value += decimal_to_6dp(&t.spot_collateral_value);
         total_account_value += decimal_to_6dp(&t.portfolio_value);
         total_unrealized_pnl += decimal_to_6dp(&t.unrealized_pnl);
     }
     AccountTotals {
         total_collateral: format_6dp(total_collateral),
+        total_spot_collateral_value: format_6dp(total_spot_collateral_value),
         total_account_value: format_6dp(total_account_value),
         total_unrealized_pnl: format_6dp(total_unrealized_pnl),
         num_subaccounts: traders.len(),
