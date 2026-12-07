@@ -7001,7 +7001,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vulcan"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7017,7 +7017,7 @@ dependencies = [
 
 [[package]]
 name = "vulcan-lib"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
