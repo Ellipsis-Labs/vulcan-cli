@@ -508,7 +508,7 @@ pub async fn send_or_dry_run_with_cu_limit(
         return Ok(None);
     }
 
-    let signer = wallet.signer()?;
+    let signer = wallet.transaction_signer()?;
 
     let rpc_client = ctx.rpc_client();
 
@@ -536,9 +536,10 @@ pub async fn send_or_dry_run_with_cu_limit(
 
     let mut tx = solana_sdk::transaction::Transaction::new_with_payer(&all_ixs, Some(&fee_payer));
     tx.message.recent_blockhash = recent_blockhash;
+    let mut vtx = solana_sdk::transaction::VersionedTransaction::from(tx);
 
     let signed = signer
-        .sign_transaction(&mut tx)
+        .sign_transaction(&mut vtx)
         .await
         .map_err(|e| VulcanError::auth("TX_SIGN_FAILED", e.to_string()))?;
 
@@ -550,7 +551,7 @@ pub async fn send_or_dry_run_with_cu_limit(
     }
 
     let sig = rpc_client
-        .send_and_confirm_transaction(&tx)
+        .send_and_confirm_transaction(&vtx)
         .map_err(|e| VulcanError::tx_failed("TX_SEND_FAILED", e.to_string()))?;
 
     Ok(Some(sig.to_string()))
@@ -1083,7 +1084,7 @@ pub async fn execute_market_order_inner(
             .num_base_lots(num_base_lots);
 
         if let Some(bracket) = bracket {
-            let rpc_client = Arc::new(ctx.rise_rpc_client_async());
+            let rpc_client = Arc::new(ctx.rpc_client_async());
             ticket_builder = ticket_builder.bracket_leg_ticket(
                 phoenix_rise::core::BracketLegTicket::new(rpc_client, bracket),
             );
@@ -1257,7 +1258,7 @@ pub async fn execute_limit_order_inner(
             }
 
             if let Some(bracket) = bracket {
-                let rpc_client = Arc::new(ctx.rise_rpc_client_async());
+                let rpc_client = Arc::new(ctx.rpc_client_async());
                 ticket_builder = ticket_builder.bracket_leg_ticket(
                     phoenix_rise::core::BracketLegTicket::new(rpc_client, bracket),
                 );
@@ -1344,7 +1345,7 @@ pub async fn execute_limit_order_inner(
         }
 
         if let Some(bracket) = bracket {
-            let rpc_client = Arc::new(ctx.rise_rpc_client_async());
+            let rpc_client = Arc::new(ctx.rpc_client_async());
             ticket_builder = ticket_builder.bracket_leg_ticket(
                 phoenix_rise::core::BracketLegTicket::new(rpc_client, bracket),
             );
@@ -1417,7 +1418,7 @@ pub async fn execute_multi_limit_order_inner(
         // single transaction. `slide` is ignored on this path (the per-leg
         // limit ix is post-only by default and Phoenix's limit builder does
         // not expose a slide option).
-        let rpc_client = Arc::new(ctx.rise_rpc_client_async());
+        let rpc_client = Arc::new(ctx.rpc_client_async());
         let mut all_ixs: Vec<solana_sdk::instruction::Instruction> = Vec::new();
         for (legs, side) in [(&bids, Side::Bid), (&asks, Side::Ask)] {
             for leg in legs.iter() {

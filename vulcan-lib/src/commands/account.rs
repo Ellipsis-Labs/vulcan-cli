@@ -84,7 +84,7 @@ pub(crate) async fn trader_onboarding_status(
     authority: &Pubkey,
 ) -> Result<ReferralActivationTraderStatus, VulcanError> {
     let trader = TraderKey::new(*authority);
-    let rpc_client = ctx.rise_rpc_client_async();
+    let rpc_client = ctx.rpc_client_async();
     fetch_referral_activation_trader_status(&rpc_client, &trader.pda())
         .await
         .map_err(|e| VulcanError::network("TRADER_STATUS_FAILED", e.to_string()))
@@ -529,7 +529,7 @@ async fn sign_onboarding_transaction_for_api(
     ixs: Vec<solana_sdk::instruction::Instruction>,
     trader_onboarder: Pubkey,
 ) -> Result<(String, String, Pubkey), VulcanError> {
-    let signer = wallet.signer()?;
+    let signer = wallet.transaction_signer()?;
     let fee_payer = signer.pubkey();
     if fee_payer != wallet.authority {
         return Err(VulcanError::auth(
@@ -549,17 +549,18 @@ async fn sign_onboarding_transaction_for_api(
         .map_err(|e| VulcanError::network("BLOCKHASH_FAILED", e.to_string()))?;
     let mut tx = solana_sdk::transaction::Transaction::new_with_payer(&ixs, Some(&fee_payer));
     tx.message.recent_blockhash = recent_blockhash;
+    let mut vtx = solana_sdk::transaction::VersionedTransaction::from(tx);
 
     let signed = signer
-        .sign_transaction(&mut tx)
+        .sign_transaction(&mut vtx)
         .await
         .map_err(|e| VulcanError::auth("TX_SIGN_FAILED", e.to_string()))?;
     if matches!(signed, SignTransactionResult::Partial(_)) {
-        validate_partial_onboarding_signatures(&tx, &trader_onboarder)?;
+        validate_partial_onboarding_signatures(&vtx, &trader_onboarder)?;
     }
 
     Ok((
-        encode_versioned_transaction(tx)?,
+        encode_versioned_transaction(&vtx)?,
         recent_blockhash.to_string(),
         fee_payer,
     ))
@@ -568,10 +569,9 @@ async fn sign_onboarding_transaction_for_api(
 /// Base64 wire encoding of `tx` as a `VersionedTransaction` (legacy message),
 /// the form the onboarding endpoints accept.
 fn encode_versioned_transaction(
-    tx: solana_sdk::transaction::Transaction,
+    versioned: &solana_sdk::transaction::VersionedTransaction,
 ) -> Result<String, VulcanError> {
-    let versioned = solana_sdk::transaction::VersionedTransaction::from(tx);
-    let bytes = bincode::serialize(&versioned)
+    let bytes = bincode::serialize(versioned)
         .map_err(|e| VulcanError::internal("TX_SERIALIZE_FAILED", e.to_string()))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
@@ -581,13 +581,13 @@ fn encode_versioned_transaction(
 /// partial signature is the expected state. Only a missing signature for any
 /// other key is fatal.
 fn validate_partial_onboarding_signatures(
-    tx: &solana_sdk::transaction::Transaction,
+    tx: &solana_sdk::transaction::VersionedTransaction,
     trader_onboarder: &Pubkey,
 ) -> Result<(), VulcanError> {
-    let num_required = tx.message.header.num_required_signatures as usize;
+    let num_required = tx.message.header().num_required_signatures as usize;
     for (position, key) in tx
         .message
-        .account_keys
+        .static_account_keys()
         .iter()
         .take(num_required)
         .enumerate()
@@ -1116,7 +1116,7 @@ mod tests {
     fn two_signer_onboarding_tx(
         authority: Pubkey,
         onboarder: Pubkey,
-    ) -> solana_sdk::transaction::Transaction {
+    ) -> solana_sdk::transaction::VersionedTransaction {
         let program_id = Pubkey::new_unique();
         let ix = solana_sdk::instruction::Instruction {
             program_id,
@@ -1126,7 +1126,9 @@ mod tests {
             ],
             data: vec![],
         };
-        solana_sdk::transaction::Transaction::new_with_payer(&[ix], Some(&authority))
+        solana_sdk::transaction::VersionedTransaction::from(
+            solana_sdk::transaction::Transaction::new_with_payer(&[ix], Some(&authority)),
+        )
     }
 
     #[test]
@@ -1506,7 +1508,7 @@ mod tests {
         let mut tx = two_signer_onboarding_tx(authority, onboarder);
         tx.signatures = vec![Signature::from([1u8; 64]), Signature::default()];
 
-        let encoded = encode_versioned_transaction(tx.clone()).unwrap();
+        let encoded = encode_versioned_transaction(&tx).unwrap();
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .unwrap();
@@ -1516,7 +1518,7 @@ mod tests {
         assert_eq!(decoded.signatures, tx.signatures);
         assert_eq!(
             decoded.message.static_account_keys(),
-            tx.message.account_keys
+            tx.message.static_account_keys()
         );
         assert!(matches!(
             decoded.message,

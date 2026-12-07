@@ -23,10 +23,10 @@ toml = "0.8"
 reqwest = { version = "0.12", features = ["json"] }
 
 # Solana
-solana-sdk = "3"
+solana-sdk = "4"
 # Fireblocks is intentionally omitted: some modes can auto-broadcast, while
 # Vulcan expects every signer to return a locally submittable transaction.
-solana-keychain = { version = "1.4", default-features = false, features = [
+solana-keychain = { version = "2.0", default-features = false, features = [
     "memory",
     "vault",
     "privy",
@@ -37,15 +37,14 @@ solana-keychain = { version = "1.4", default-features = false, features = [
     "crossmint",
     "dfns",
     "openfort",
-    "sdk-v3",
+    "sdk-v4",
 ] }
-solana-pubkey = { version = "3", features = ["curve25519"] }
+solana-pubkey = { version = "4", features = ["curve25519"] }
 solana-instruction = { version = "3", default-features = false, features = ["std"] }
-solana-rpc-client = "3"
-# phoenix-rise >= 0.17 builds on the v4 RPC client; Rise helpers that take an
-# RpcClient need this one.
-solana-rpc-client-v4 = { package = "solana-rpc-client", version = ">=4.2.2, <4.4" }
-solana-rpc-client-api = "3"
+# Agave 4.4 moves public RPC types to solana-transaction/message 5.x; stay on
+# the 4.2/4.3 line to match phoenix-rise >= 0.17.
+solana-rpc-client = ">=4.2.2, <4.4"
+solana-rpc-client-api = ">=4.2.2, <4.4"
 solana-commitment-config = "3"
 solana-compute-budget-interface = "3"
 

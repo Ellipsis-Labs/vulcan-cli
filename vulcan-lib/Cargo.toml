@@ -31,7 +31,6 @@ solana-sdk        = { workspace = true }
 solana-keychain   = { workspace = true }
 solana-pubkey     = { workspace = true }
 solana-rpc-client = { workspace = true }
-solana-rpc-client-v4 = { workspace = true }
 solana-rpc-client-api = { workspace = true }
 solana-commitment-config = { workspace = true }
 solana-compute-budget-interface = { workspace = true }

@@ -323,17 +323,6 @@ impl AppContext {
         )
     }
 
-    /// Async RPC client of the major version `phoenix-rise` builds on, for Rise
-    /// helpers that take an `RpcClient` (bracket legs, onboarding status).
-    pub fn rise_rpc_client_async(
-        &self,
-    ) -> solana_rpc_client_v4::nonblocking::rpc_client::RpcClient {
-        solana_rpc_client_v4::nonblocking::rpc_client::RpcClient::new_with_commitment(
-            self.config.network.rpc_url.clone(),
-            CommitmentConfig::confirmed(),
-        )
-    }
-
     /// Resolve which stored-wallet name to use for read-only commands.
     /// Precedence: explicit per-call override > global `--wallet` flag (`wallet_override`)
     /// > default wallet. Errors if no wallet can be determined.
