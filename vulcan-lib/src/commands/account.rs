@@ -21,7 +21,9 @@ use phoenix_rise::ix::register_trader::{create_register_trader_ix, RegisterTrade
 use serde::Serialize;
 use solana_keychain::SignTransactionResult;
 use solana_pubkey::Pubkey;
-use solana_rpc_client_api::config::RpcSimulateTransactionConfig;
+use solana_rpc_client_api::config::{
+    RpcSimulateTransactionAccountsConfig, RpcSimulateTransactionConfig,
+};
 use std::str::FromStr;
 
 /// Default and maximum `max_positions` for the cross-margin trader account.
@@ -127,7 +129,7 @@ async fn ensure_sol_for_cross_trader_rent(
     ctx: &AppContext,
     payer: Pubkey,
     max_positions: u32,
-) -> Result<(), VulcanError> {
+) -> Result<u64, VulcanError> {
     let account_size = trader_account_size(max_positions)?;
     let rpc = ctx.rpc_client_async();
     let required_lamports = rpc
@@ -151,6 +153,59 @@ async fn ensure_sol_for_cross_trader_rent(
         ));
     }
 
+    Ok(required_lamports)
+}
+
+/// Generous ceiling for base transaction signature fees (2 signers = 10,000 lamports).
+const MAX_ONBOARDING_BASE_FEE_LAMPORTS: u64 = 100_000;
+
+fn validate_onboarding_simulation_charge(
+    pre_balance: u64,
+    post_lamports: Option<u64>,
+    expected_rent_lamports: u64,
+) -> Result<(), VulcanError> {
+    let post_balance = post_lamports.ok_or_else(|| {
+        VulcanError::tx_failed(
+            "REGISTRATION_SIMULATION_CHARGE_EXCEEDED",
+            "Registration simulation did not return post-simulation fee payer balance; refusing to sign.",
+        )
+    })?;
+    let charged = pre_balance.saturating_sub(post_balance);
+    let max_allowed = expected_rent_lamports
+        .saturating_add(MAX_ONBOARDING_PRIORITY_FEE_LAMPORTS as u64)
+        .saturating_add(MAX_ONBOARDING_BASE_FEE_LAMPORTS);
+    if charged > max_allowed {
+        return Err(VulcanError::tx_failed(
+            "REGISTRATION_SIMULATION_CHARGE_EXCEEDED",
+            format!(
+                "Registration simulation charged payer {} SOL ({charged} lamports), exceeding maximum allowed {} SOL ({max_allowed} lamports: rent {expected_rent_lamports} + fees); refusing to sign.",
+                format_sol_lamports(charged),
+                format_sol_lamports(max_allowed),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Defense-in-depth check on simulation logs: every top-level (`invoke [1]`)
+/// program invocation must be either Phoenix or ComputeBudget.
+fn validate_onboarding_simulation_logs(logs: &[String]) -> Result<(), VulcanError> {
+    let phoenix_id = phoenix_rise::ix::PHOENIX_PROGRAM_ID.to_string();
+    let compute_budget_id = solana_compute_budget_interface::id().to_string();
+    for line in logs {
+        if let Some(rest) = line.strip_prefix("Program ") {
+            if let Some(program_id) = rest.strip_suffix(" invoke [1]") {
+                if program_id != phoenix_id && program_id != compute_budget_id {
+                    return Err(VulcanError::tx_failed(
+                        "REGISTRATION_SIMULATION_UNEXPECTED_PROGRAM",
+                        format!(
+                            "Registration simulation invoked unexpected top-level program {program_id}; refusing to sign."
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -158,27 +213,34 @@ async fn simulate_onboarding_transaction(
     ctx: &AppContext,
     ixs: &[solana_sdk::instruction::Instruction],
     fee_payer: Pubkey,
+    expected_rent_lamports: u64,
 ) -> Result<(), VulcanError> {
+    let rpc = ctx.rpc_client_async();
+    let pre_balance = rpc
+        .get_balance(&fee_payer)
+        .await
+        .map_err(|e| VulcanError::network("RPC_BALANCE_FAILED", e.to_string()))?;
     let tx = solana_sdk::transaction::Transaction::new_with_payer(ixs, Some(&fee_payer));
-    let result = ctx
-        .rpc_client_async()
+    let result = rpc
         .simulate_transaction_with_config(
             &tx,
             RpcSimulateTransactionConfig {
                 sig_verify: false,
                 replace_recent_blockhash: true,
                 commitment: Some(solana_commitment_config::CommitmentConfig::confirmed()),
+                accounts: Some(RpcSimulateTransactionAccountsConfig {
+                    encoding: None,
+                    addresses: vec![fee_payer.to_string()],
+                }),
                 ..RpcSimulateTransactionConfig::default()
             },
         )
         .await
         .map_err(|e| VulcanError::network("REGISTRATION_SIMULATION_RPC_FAILED", e.to_string()))?;
 
+    let all_logs = result.value.logs.unwrap_or_default();
     if let Some(err) = result.value.err {
-        let logs = result
-            .value
-            .logs
-            .unwrap_or_default()
+        let logs = all_logs
             .into_iter()
             .rev()
             .take(8)
@@ -198,6 +260,16 @@ async fn simulate_onboarding_transaction(
             ),
         ));
     }
+
+    validate_onboarding_simulation_logs(&all_logs)?;
+    let post_lamports = result
+        .value
+        .accounts
+        .as_ref()
+        .and_then(|accounts| accounts.first())
+        .and_then(|acct| acct.as_ref())
+        .map(|acct| acct.lamports);
+    validate_onboarding_simulation_charge(pre_balance, post_lamports, expected_rent_lamports)?;
 
     Ok(())
 }
@@ -528,6 +600,7 @@ async fn sign_onboarding_transaction_for_api(
     wallet: &ResolvedSigner,
     ixs: Vec<solana_sdk::instruction::Instruction>,
     trader_onboarder: Pubkey,
+    expected_rent_lamports: u64,
 ) -> Result<(String, String, Pubkey), VulcanError> {
     let signer = wallet.transaction_signer()?;
     let fee_payer = signer.pubkey();
@@ -541,7 +614,7 @@ async fn sign_onboarding_transaction_for_api(
         ));
     }
 
-    simulate_onboarding_transaction(ctx, &ixs, fee_payer).await?;
+    simulate_onboarding_transaction(ctx, &ixs, fee_payer, expected_rent_lamports).await?;
 
     let recent_blockhash = ctx
         .rpc_client()
@@ -716,8 +789,8 @@ async fn submit_referral_activation_tx(
         parse_api_pubkey_list(&keys.active_trader_buffer, "active_trader_buffer")?;
 
     let mut ixs = Vec::<solana_sdk::instruction::Instruction>::new();
-    if status.should_include_register_trader() {
-        ensure_sol_for_cross_trader_rent(ctx, authority, max_positions).await?;
+    let expected_rent_lamports = if status.should_include_register_trader() {
+        let rent = ensure_sol_for_cross_trader_rent(ctx, authority, max_positions).await?;
 
         let register_params = RegisterTraderParams::builder()
             .payer(authority)
@@ -733,7 +806,10 @@ async fn submit_referral_activation_tx(
                 .map_err(|e| VulcanError::api("BUILD_REGISTER_FAILED", e.to_string()))?
                 .into(),
         );
-    }
+        rent
+    } else {
+        0
+    };
 
     let onboard_params = OnboardTraderDelegatedParams::builder()
         .authority(trader_onboarder)
@@ -749,8 +825,14 @@ async fn submit_referral_activation_tx(
             .into(),
     );
 
-    let (transaction, recent_blockhash, _) =
-        sign_onboarding_transaction_for_api(ctx, &wallet, ixs, trader_onboarder).await?;
+    let (transaction, recent_blockhash, _) = sign_onboarding_transaction_for_api(
+        ctx,
+        &wallet,
+        ixs,
+        trader_onboarder,
+        expected_rent_lamports,
+    )
+    .await?;
     let response = ctx
         .http_client
         .invite()
@@ -1012,12 +1094,20 @@ async fn submit_builder_onboarding_tx(
         },
     )?;
 
-    if built.include_register_trader {
-        ensure_sol_for_cross_trader_rent(ctx, fee_payer, built.max_positions).await?;
-    }
+    let expected_rent_lamports = if built.include_register_trader {
+        ensure_sol_for_cross_trader_rent(ctx, fee_payer, built.max_positions).await?
+    } else {
+        0
+    };
 
-    let (transaction, _, _) =
-        sign_onboarding_transaction_for_api(ctx, &wallet, ixs, trader_onboarder).await?;
+    let (transaction, _, _) = sign_onboarding_transaction_for_api(
+        ctx,
+        &wallet,
+        ixs,
+        trader_onboarder,
+        expected_rent_lamports,
+    )
+    .await?;
     let response = ctx
         .http_client
         .exchange()
@@ -1541,5 +1631,54 @@ mod tests {
         assert_eq!(format_sol_lamports(1), "0.000000001");
         assert_eq!(format_sol_lamports(1_500_000_000), "1.5");
         assert_eq!(format_sol_lamports(2_000_000_000), "2.0");
+    }
+
+    #[test]
+    fn onboarding_simulation_charge_allows_expected_rent_and_fees_and_rejects_drain() {
+        let pre = 100_000_000u64;
+        let rent = 38_000_000u64;
+        // Exact rent + 10k base fee + 500k priority fee is within ceiling.
+        assert!(
+            validate_onboarding_simulation_charge(pre, Some(pre - rent - 510_000), rent).is_ok()
+        );
+
+        // Missing post-simulation account fails closed.
+        let missing = validate_onboarding_simulation_charge(pre, None, rent).unwrap_err();
+        assert_eq!(missing.code, "REGISTRATION_SIMULATION_CHARGE_EXCEEDED");
+
+        // Extra drain of 5M lamports beyond rent + max fees is rejected.
+        let drain = validate_onboarding_simulation_charge(
+            pre,
+            Some(
+                pre - rent
+                    - (MAX_ONBOARDING_PRIORITY_FEE_LAMPORTS as u64)
+                    - MAX_ONBOARDING_BASE_FEE_LAMPORTS
+                    - 1,
+            ),
+            rent,
+        )
+        .unwrap_err();
+        assert_eq!(drain.code, "REGISTRATION_SIMULATION_CHARGE_EXCEEDED");
+    }
+
+    #[test]
+    fn onboarding_simulation_logs_allow_phoenix_and_compute_budget_and_reject_foreign_invoke() {
+        let phoenix = phoenix_rise::ix::PHOENIX_PROGRAM_ID.to_string();
+        let cb = solana_compute_budget_interface::id().to_string();
+        let ok_logs = vec![
+            format!("Program {cb} invoke [1]"),
+            format!("Program {cb} success"),
+            format!("Program {phoenix} invoke [1]"),
+            "Program 11111111111111111111111111111111 invoke [2]".to_string(),
+            "Program 11111111111111111111111111111111 success".to_string(),
+            format!("Program {phoenix} success"),
+        ];
+        assert!(validate_onboarding_simulation_logs(&ok_logs).is_ok());
+
+        // Top-level System transfer appended by a compromised API is rejected.
+        let mut bad_logs = ok_logs;
+        bad_logs.push("Program 11111111111111111111111111111111 invoke [1]".to_string());
+        let err = validate_onboarding_simulation_logs(&bad_logs).unwrap_err();
+        assert_eq!(err.code, "REGISTRATION_SIMULATION_UNEXPECTED_PROGRAM");
     }
 }

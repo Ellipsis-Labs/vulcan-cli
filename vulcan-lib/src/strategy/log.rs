@@ -274,7 +274,11 @@ pub(crate) fn run_lock_is_held(runs_dir: &Path, run_id: &str) -> bool {
     };
     match file.try_lock() {
         Err(std::fs::TryLockError::WouldBlock) => true,
-        Ok(()) => active_legacy_lock_pid(&file).is_some(),
+        Ok(()) => {
+            let legacy_held = active_legacy_lock_pid(&file).is_some();
+            let _ = file.unlock();
+            legacy_held
+        }
         Err(std::fs::TryLockError::Error(_)) => false,
     }
 }
