@@ -160,6 +160,26 @@ impl TraderStateResponse {
         self.snapshot.find_subaccount(subaccount_index)
     }
 
+    /// Why sweeping `subaccount` back to cross-margin would fail or strand
+    /// collateral: open positions (other than `closing_symbol`) or orders,
+    /// or a negative quote balance that would turn the spot sweeps into
+    /// silent no-ops (see [`crate::commands::collateral::plan_child_sweep`]).
+    pub(crate) fn sweep_blocker(
+        &self,
+        subaccount: &TraderStateSubaccount,
+        closing_symbol: Option<&str>,
+        cover_debt: bool,
+    ) -> Option<String> {
+        subaccount.sweep_blocker(closing_symbol).or_else(|| {
+            crate::commands::collateral::plan_child_sweep(
+                &self.trader,
+                subaccount.subaccount_index,
+                cover_debt,
+            )
+            .blocker
+        })
+    }
+
     pub(crate) fn has_cross_margin_subaccount(&self) -> bool {
         self.find_subaccount(0).is_some()
     }
@@ -453,6 +473,12 @@ pub struct SpotCollateralBalance {
     /// False when no price or collateral config is available, so the asset
     /// counts as zero toward margin.
     pub priced: bool,
+    /// Most of this asset withdrawable (or transferable out) now under the
+    /// margin check, in token units. `None` when it cannot be computed
+    /// (no price or collateral config).
+    pub max_withdrawable: Option<String>,
+    /// [`Self::max_withdrawable`] in native atoms (lamports for SOL).
+    pub max_withdrawable_atoms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -552,6 +578,19 @@ async fn compute_trader_state_bundle(
     let views = compute_trader_views_from_state(&authority, &state, &metadata)?;
     let order_data = project_all_trader_state_order_data(&state.snapshot, &metadata);
     Ok(TraderStateBundle { views, order_data })
+}
+
+/// Trader state plus metadata hydrated with the prices its margin math
+/// needs (held spot collateral, referenced markets).
+pub(crate) async fn fetch_hydrated_trader_state(
+    ctx: &AppContext,
+    authority: &Pubkey,
+    pda_index: u8,
+) -> Result<(TraderStateResponse, PhoenixMetadata), VulcanError> {
+    let state = fetch_trader_state_snapshot(ctx, authority, pda_index).await?;
+    let mut metadata = ctx.metadata().await?.clone();
+    hydrate_metadata_for_trader_state(ctx, &mut metadata, &state).await?;
+    Ok((state, metadata))
 }
 
 pub(crate) async fn fetch_trader_state_snapshot(
@@ -826,9 +865,25 @@ async fn hydrate_metadata_for_trader_state(
     Ok(())
 }
 
+/// Margin-allowed withdrawable atoms of one spot asset, or `None` when the
+/// asset has no registry params or price.
+pub(crate) fn max_withdrawable_spot_atoms(
+    margin: &TraderPortfolioMargin,
+    metadata: &PhoenixMetadata,
+    asset_index: u32,
+) -> Option<u64> {
+    let params = metadata
+        .spot_collateral_params()
+        .iter()
+        .find(|params| params.asset_index == asset_index)?;
+    let price = metadata.spot_collateral_input(asset_index, 0)?.price?;
+    margin.max_withdrawable_spot_collateral(params, price).ok()
+}
+
 fn spot_collateral_balances(
     subaccount: &SubaccountState,
     margin: &TraderPortfolioMargin,
+    metadata: &PhoenixMetadata,
 ) -> Vec<SpotCollateralBalance> {
     let mut assets: Vec<_> = subaccount
         .spot_collaterals
@@ -845,6 +900,7 @@ fn spot_collateral_balances(
                 .find(|valued| valued.asset_index == spot.asset_index);
             let notional = valued.map(|v| v.notional).unwrap_or(QuoteLots::ZERO);
             let discounted = valued.map(|v| v.discounted).unwrap_or(QuoteLots::ZERO);
+            let max_withdrawable = max_withdrawable_spot_atoms(margin, metadata, spot.asset_index);
             SpotCollateralBalance {
                 symbol: spot.symbol.clone(),
                 asset_index: spot.asset_index,
@@ -857,6 +913,10 @@ fn spot_collateral_balances(
                 collateral_value_usd: decimal_from_quote_lots(discounted).ui,
                 retained_bps: valued.map(|v| v.retained_bps.as_inner()).unwrap_or(0),
                 priced: notional > QuoteLots::ZERO,
+                max_withdrawable: max_withdrawable.map(|atoms| {
+                    crate::commands::collateral::atoms_to_ui_string(atoms, u32::from(spot.decimals))
+                }),
+                max_withdrawable_atoms: max_withdrawable,
             }
         })
         .collect()
@@ -899,7 +959,7 @@ pub(crate) fn compute_trader_views_from_state(
         let withdrawable = margin
             .calculate_withdrawable_collateral()
             .map_err(|e| VulcanError::api("TRADER_VIEW_COMPUTE_FAILED", format!("{e:?}")))?;
-        let spot_collaterals = spot_collateral_balances(sdk_subaccount, &margin);
+        let spot_collaterals = spot_collateral_balances(sdk_subaccount, &margin, metadata);
         let has_unpriced_spot = spot_collaterals.iter().any(|spot| !spot.priced);
 
         let capabilities = subaccount
@@ -1270,12 +1330,12 @@ pub(crate) mod tests {
                 global_config: "global-config".to_string(),
                 current_authorities: authorities.clone(),
                 pending_authorities: authorities,
-                canonical_mint: "mint".to_string(),
-                global_vault: "vault".to_string(),
+                canonical_mint: Pubkey::new_from_array([16; 32]).to_string(),
+                global_vault: Pubkey::new_from_array([17; 32]).to_string(),
                 perp_asset_map: Pubkey::new_from_array([13; 32]).to_string(),
                 global_trader_index: vec![Pubkey::new_from_array([14; 32]).to_string()],
                 active_trader_buffer: vec![Pubkey::new_from_array([15; 32]).to_string()],
-                withdraw_queue: "withdraw-queue".to_string(),
+                withdraw_queue: Pubkey::new_from_array([18; 32]).to_string(),
             },
             markets: [("SOL".to_string(), sol_market())].into_iter().collect(),
         });

@@ -116,6 +116,10 @@
       "category": "validation",
       "recovery": "Provide the required argument. Check tool schema for required fields"
     },
+    "INVALID_ARG": {
+      "category": "validation",
+      "recovery": "The argument is outside its allowed range; check the tool schema and pass an in-range value"
+    },
     "EMPTY_NAME": {
       "category": "validation",
       "recovery": "Wallet name cannot be empty"
@@ -483,6 +487,134 @@
     "TRADER_VIEW_COMPUTE_FAILED": {
       "category": "api",
       "recovery": "Margin could not be computed from trader state. Retry; if it persists, check `vulcan market info` for the affected market and report a bug"
+    },
+    "INVALID_AMOUNT": {
+      "category": "validation",
+      "recovery": "Pass a positive, finite amount in token units of the asset"
+    },
+    "AMOUNT_PRECISION_EXCEEDED": {
+      "category": "validation",
+      "recovery": "Use no more decimal places than the asset supports (see `margin assets` decimals)"
+    },
+    "AMOUNT_OVERFLOW": {
+      "category": "validation",
+      "recovery": "Amount is too large to represent in native units; use a smaller amount"
+    },
+    "AMOUNT_TOO_SMALL": {
+      "category": "validation",
+      "recovery": "Amount rounds to zero native units; use a larger amount"
+    },
+    "UNKNOWN_COLLATERAL_ASSET": {
+      "category": "validation",
+      "recovery": "Run `vulcan margin assets` (vulcan_margin_assets) and pass a listed symbol"
+    },
+    "SPOT_ASSET_REQUIRED": {
+      "category": "validation",
+      "recovery": "This operation needs a spot collateral asset (not USDC); pass e.g. --asset SOL"
+    },
+    "COLLATERAL_ASSET_INACTIVE": {
+      "category": "validation",
+      "recovery": "The asset is not accepting deposits or swaps right now; check `margin assets` and use an active asset"
+    },
+    "SPOT_COLLATERAL_CAP_EXCEEDED": {
+      "category": "validation",
+      "recovery": "Deposit no more than the reported headroom; amounts above the cap would sit uncounted as excess"
+    },
+    "INSUFFICIENT_WALLET_BALANCE": {
+      "category": "validation",
+      "recovery": "Fund the wallet or lower the amount; native SOL deposits keep 0.01 SOL for fees"
+    },
+    "WALLET_BALANCE_FETCH_FAILED": {
+      "category": "network",
+      "recovery": "RPC failed while reading the wallet balance; retry"
+    },
+    "INSUFFICIENT_WITHDRAWABLE": {
+      "category": "validation",
+      "recovery": "Withdraw at most max_withdrawable from `vulcan margin status`/position state"
+    },
+    "NO_SPOT_BALANCE": {
+      "category": "validation",
+      "recovery": "The subaccount holds none of this asset; check `margin status`"
+    },
+    "QUEUED_WITHDRAW_USDC_ONLY": {
+      "category": "validation",
+      "recovery": "--queued applies to USDC only; withdraw spot assets without it"
+    },
+    "INSTANT_WITHDRAWALS_UNAVAILABLE": {
+      "category": "validation",
+      "recovery": "Instant USDC withdrawals are paused; retry with --queued (queued=true), then run `margin withdraw-complete` once processed"
+    },
+    "NOTHING_TO_COMPLETE": {
+      "category": "validation",
+      "recovery": "No processed queued withdrawal tokens in the wallet yet; wait for processing and retry"
+    },
+    "ATA_DERIVE_FAILED": {
+      "category": "internal",
+      "recovery": "Report a bug: failed to derive the associated token account"
+    },
+    "INVALID_CANONICAL_MINT": {
+      "category": "api",
+      "recovery": "Exchange metadata has an invalid canonical mint; retry later or report"
+    },
+    "SWAP_CROSS_MARGIN_ONLY": {
+      "category": "validation",
+      "recovery": "Swaps run on cross-margin (subaccount 0) only; transfer collateral there first"
+    },
+    "SWAP_SAME_ASSET": {
+      "category": "validation",
+      "recovery": "Pick different --from and --to assets"
+    },
+    "SWAP_BUILD_FAILED": {
+      "category": "api",
+      "recovery": "The swap route could not be built; retry, reduce size, or raise slippage within limits"
+    },
+    "SWAP_TX_INVALID": {
+      "category": "api",
+      "recovery": "The server-built swap transaction failed validation and was not signed; retry, and report if it persists"
+    },
+    "SWAP_LOOKUP_TABLE_FETCH_FAILED": {
+      "category": "network",
+      "recovery": "The swap transaction's address lookup tables could not be fetched, so it was not signed; check the RPC endpoint and retry"
+    },
+    "SWAP_TX_DECODE_FAILED": {
+      "category": "api",
+      "recovery": "The server-built swap transaction could not be decoded and was not signed; retry"
+    },
+    "SWAP_SLIPPAGE_EXCEEDED": {
+      "category": "validation",
+      "recovery": "The quote is worse than the slippage bound; retry later or raise --slippage-bps"
+    },
+    "SWAP_PREFLIGHT_REJECTED": {
+      "category": "validation",
+      "recovery": "Margin or the output asset cap would not accept this swap; reduce the amount or pick another output asset"
+    },
+    "SWAP_PREFLIGHT_FAILED": {
+      "category": "api",
+      "recovery": "Could not compute the swap margin preflight; retry"
+    },
+    "SWEEP_BLOCKED": {
+      "category": "validation",
+      "recovery": "Read the reason: close positions/orders first, or leave debt cover on (omit --no-cover-debt) with enough cross-margin USDC to cover the child quote debt"
+    },
+    "COLLATERAL_TOTALS_FAILED": {
+      "category": "api",
+      "recovery": "Collateral totals history request failed; retry"
+    },
+    "LIQUIDATION_HISTORY_FAILED": {
+      "category": "api",
+      "recovery": "Liquidation history request failed; retry"
+    },
+    "WS_URL_INVALID": {
+      "category": "config",
+      "recovery": "Check network.api_url in ~/.vulcan/config.toml"
+    },
+    "WS_STREAM_CLOSED": {
+      "category": "network",
+      "recovery": "The live stream closed; rerun the command with --watch"
+    },
+    "WS_RECONNECT_FAILED": {
+      "category": "network",
+      "recovery": "WebSocket reconnects kept failing; check connectivity and rerun"
     }
   }
 }

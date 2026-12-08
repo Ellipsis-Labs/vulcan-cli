@@ -35,6 +35,7 @@ solana-rpc-client = { workspace = true }
 solana-rpc-client-api = { workspace = true }
 solana-commitment-config = { workspace = true }
 solana-compute-budget-interface = { workspace = true }
+solana-address-lookup-table-interface = { workspace = true }
 
 # Encryption
 aes-gcm = { workspace = true }

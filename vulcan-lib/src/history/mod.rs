@@ -4,7 +4,7 @@ use crate::context::AppContext;
 use crate::error::VulcanError;
 use phoenix_rise::types::prelude::{
     CollateralHistoryRequest, FundingHistoryQueryParams, OrderHistoryV2QueryParams, PnlQueryParams,
-    PnlResolution, TradeHistoryQueryParams,
+    PnlResolution, TradeHistoryQueryParams, UserLiquidationHistoryQueryParams,
 };
 use serde::Serialize;
 use solana_pubkey::Pubkey;
@@ -111,6 +111,63 @@ pub async fn collateral(
     Ok(HistoryResult {
         history_type: "collateral".to_string(),
         symbol: None,
+        limit,
+        cursor: cursor.map(str::to_string),
+        next_cursor: response.next_cursor,
+        prev_cursor: response.prev_cursor,
+        has_more: response.has_more,
+        count: response.data.len(),
+        data: serde_json::to_value(response.data).unwrap_or(serde_json::Value::Null),
+    })
+}
+
+/// Lifetime deposit/withdrawal totals per collateral asset.
+pub async fn collateral_totals(ctx: &AppContext) -> Result<HistoryResult, VulcanError> {
+    let authority = default_authority(ctx)?;
+    let response = ctx
+        .http_client
+        .collateral()
+        .get_user_collateral_totals(&authority)
+        .await
+        .map_err(|e| VulcanError::api("COLLATERAL_TOTALS_FAILED", e.to_string()))?;
+    Ok(HistoryResult {
+        history_type: "collateral-totals".to_string(),
+        symbol: None,
+        limit: response.assets.len() as i64,
+        cursor: None,
+        next_cursor: None,
+        prev_cursor: None,
+        has_more: false,
+        count: response.assets.len(),
+        data: serde_json::to_value(&response).unwrap_or(serde_json::Value::Null),
+    })
+}
+
+/// Liquidation events for the active wallet's trader PDA 0.
+pub async fn liquidations(
+    ctx: &AppContext,
+    symbol: Option<&str>,
+    subaccount: Option<u8>,
+    limit: i64,
+    cursor: Option<&str>,
+) -> Result<HistoryResult, VulcanError> {
+    let authority = default_authority(ctx)?;
+    let params = UserLiquidationHistoryQueryParams {
+        pda_index: 0,
+        subaccount_index: subaccount.map(i32::from),
+        symbol: symbol.map(|s| s.to_ascii_uppercase()),
+        limit: Some(limit.clamp(1, 100)),
+        cursor: cursor.map(str::to_string),
+    };
+    let response = ctx
+        .http_client
+        .trades()
+        .get_user_liquidation_history(&authority, params)
+        .await
+        .map_err(|e| VulcanError::api("LIQUIDATION_HISTORY_FAILED", e.to_string()))?;
+    Ok(HistoryResult {
+        history_type: "liquidations".to_string(),
+        symbol: symbol.map(str::to_string),
         limit,
         cursor: cursor.map(str::to_string),
         next_cursor: response.next_cursor,

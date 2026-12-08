@@ -30,6 +30,22 @@ pub async fn execute_inner(
         HistoryCommand::Collateral { limit, cursor } => {
             crate::history::collateral(ctx, limit, cursor.as_deref()).await
         }
+        HistoryCommand::CollateralTotals => crate::history::collateral_totals(ctx).await,
+        HistoryCommand::Liquidations {
+            symbol,
+            subaccount,
+            limit,
+            cursor,
+        } => {
+            crate::history::liquidations(
+                ctx,
+                symbol.as_deref(),
+                subaccount,
+                limit,
+                cursor.as_deref(),
+            )
+            .await
+        }
         HistoryCommand::Funding {
             symbol,
             limit,

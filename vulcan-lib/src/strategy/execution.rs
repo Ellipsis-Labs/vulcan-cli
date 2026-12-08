@@ -108,6 +108,7 @@ pub(crate) async fn execute_live_market(
         None,
         request.margin_mode == StrategyMarginMode::Isolated,
         request.isolated_collateral,
+        None,
         false,
         None,
     )
@@ -161,6 +162,7 @@ pub(crate) async fn execute_live_market_base_lots(
         None,
         margin_mode == StrategyMarginMode::Isolated,
         isolated_collateral,
+        None,
         false,
         None,
     )

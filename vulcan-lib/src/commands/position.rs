@@ -7,6 +7,7 @@ use crate::output::{render_success, TableRenderable};
 use phoenix_rise::ix::types::Side;
 use serde::Serialize;
 use solana_pubkey::Pubkey;
+use std::str::FromStr;
 
 // ── Result types ────────────────────────────────────────────────────────
 
@@ -90,6 +91,16 @@ pub struct PositionDetailResult {
     pub initial_margin: String,
     pub maintenance_margin: String,
     pub liquidation_price: String,
+    /// `hawkeye` when `liquidation_price` came from an on-chain Hawkeye
+    /// simulation (used when the subaccount holds spot collateral), else
+    /// `local` (SDK margin math on the API snapshot).
+    pub liquidation_price_source: String,
+    /// The local estimate, kept when Hawkeye supplied `liquidation_price`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_liquidation_price: Option<String>,
+    /// Why the Hawkeye lookup was skipped or failed, when it was attempted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hawkeye_error: Option<String>,
     pub take_profit_price: Option<String>,
     pub stop_loss_price: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -117,7 +128,16 @@ impl TableRenderable for PositionDetailResult {
         println!("  Position value: {}", self.position_value);
         println!("  Initial margin: {}", self.initial_margin);
         println!("  Maintenance margin: {}", self.maintenance_margin);
-        println!("  Liquidation price: {}", self.liquidation_price);
+        println!(
+            "  Liquidation price: {} ({})",
+            self.liquidation_price, self.liquidation_price_source
+        );
+        if let Some(local) = &self.local_liquidation_price {
+            println!("  Local estimate: {}", local);
+        }
+        if let Some(err) = &self.hawkeye_error {
+            println!("  Hawkeye unavailable: {}", err);
+        }
         if let Some(tp) = &self.take_profit_price {
             println!("  Take profit: {}", tp);
         }
@@ -153,6 +173,9 @@ pub struct CloseResult {
     pub swept_subaccount: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sweep_skipped_reason: Option<String>,
+    /// Spot collateral assets (hex indexes) swept with the USDC.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub spot_assets_swept: Vec<String>,
     /// Slippage bound applied to the reduce-only market order, in bps.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slippage_bps: Option<u32>,
@@ -494,6 +517,18 @@ pub async fn execute_show_inner(
         }
     }
 
+    let local_liq = format_liq_price(&pos.liquidation_price.ui);
+    let (liquidation_price, liquidation_price_source, local_liquidation_price, hawkeye_error) =
+        if trader_view.spot_collaterals.is_empty() {
+            (local_liq, "local", None, None)
+        } else {
+            match hawkeye_liquidation_price(ctx, &trader_view.trader_key, &pos.symbol).await {
+                Ok(Some(price)) => (price, "hawkeye", Some(local_liq), None),
+                Ok(None) => ("N/A".to_string(), "hawkeye", Some(local_liq), None),
+                Err(err) => (local_liq, "local", None, Some(err)),
+            }
+        };
+
     Ok(PositionDetailResult {
         symbol: pos.symbol.clone(),
         side: position_side(&pos.position_size.ui).to_string(),
@@ -504,7 +539,10 @@ pub async fn execute_show_inner(
         position_value: pos.position_value.ui.clone(),
         initial_margin: pos.initial_margin.ui.clone(),
         maintenance_margin: pos.maintenance_margin.ui.clone(),
-        liquidation_price: format_liq_price(&pos.liquidation_price.ui),
+        liquidation_price,
+        liquidation_price_source: liquidation_price_source.to_string(),
+        local_liquidation_price,
+        hawkeye_error,
         take_profit_price: pos.take_profit_price.as_ref().map(|d| d.ui.clone()),
         stop_loss_price: pos.stop_loss_price.as_ref().map(|d| d.ui.clone()),
         tp_levels,
@@ -513,6 +551,42 @@ pub async fn execute_show_inner(
         accumulated_funding: pos.accumulated_funding.ui.clone(),
         subaccount_index: sub_idx,
     })
+}
+
+/// Upper bound on a Hawkeye simulation so a slow RPC never stalls a read.
+const HAWKEYE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Authoritative liquidation price from an on-chain Hawkeye simulation.
+/// Spot collateral is valued on-chain with live oracle/index prices and the
+/// exact discount curve, which the local estimate can only approximate.
+/// Errors are returned as text so the caller can fall back to the local
+/// estimate without failing the read.
+async fn hawkeye_liquidation_price(
+    ctx: &AppContext,
+    trader_key: &str,
+    symbol: &str,
+) -> Result<Option<String>, String> {
+    let trader = Pubkey::from_str(trader_key).map_err(|e| format!("invalid trader key: {e}"))?;
+    let metadata = ctx.metadata().await.map_err(|e| e.message)?;
+    let symbol_upper = symbol.to_ascii_uppercase();
+    let asset_id = metadata
+        .get_market(&symbol_upper)
+        .map(|m| m.asset_id)
+        .ok_or_else(|| format!("unknown market {symbol_upper}"))?;
+    let calc = crate::commands::sizing::market_calculator(metadata, &symbol_upper)
+        .map_err(|e| e.message)?;
+    let client =
+        phoenix_rise::core::PhoenixHawkeyeClient::new(ctx.config.network.rpc_url.clone(), metadata);
+    let sim = tokio::time::timeout(
+        HAWKEYE_TIMEOUT,
+        client.view_liquidation_price_for_trader(trader, asset_id),
+    )
+    .await
+    .map_err(|_| "Hawkeye simulation timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok(crate::commands::collateral::hawkeye_liquidation_price(
+        &sim.value, calc,
+    ))
 }
 
 /// Close and reduce orders may only shrink the position, so they always
@@ -694,18 +768,32 @@ async fn close_position(
     )
     .await?;
 
-    // Auto-sweep only when the child has no other position/order-like state.
+    // Auto-sweep only when the child has no other position/order-like state
+    // and its quote balance would not turn the spot sweeps into no-ops. The
+    // sweep returns USDC and every held spot asset, covering a negative
+    // child quote balance from cross-margin first.
+    let mut spot_assets_swept = Vec::new();
     let (swept_subaccount, sweep_skipped_reason) = if subaccount_index > 0 {
-        if let Some(reason) = subaccount.sweep_blocker(Some(&symbol_upper)) {
+        if let Some(reason) = trader_state.sweep_blocker(subaccount, Some(&symbol_upper), true) {
             (None, Some(reason))
         } else {
-            let child_pda =
-                phoenix_rise::api::TraderKey::derive_pda(&authority, pda_index, subaccount_index);
-            let parent_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, pda_index, 0);
-            let sweep_ixs = builder
-                .build_transfer_collateral_child_to_parent(authority, child_pda, parent_pda)
-                .map_err(|e| VulcanError::api("BUILD_SWEEP_FAILED", e.to_string()))?;
-            ixs.extend(sweep_ixs);
+            let options = crate::commands::collateral::ChildSweepOptions::default();
+            let plan = crate::commands::collateral::plan_child_sweep(
+                &trader_state.trader,
+                subaccount_index,
+                options.cover_debt,
+            );
+            spot_assets_swept = plan
+                .spot_asset_indexes
+                .iter()
+                .map(|idx| format!("{idx:#x}"))
+                .collect();
+            ixs.extend(crate::commands::collateral::child_sweep_ixs(
+                &builder,
+                &trader_state.trader,
+                subaccount_index,
+                options,
+            )?);
             (Some(subaccount_index), None)
         }
     } else {
@@ -724,6 +812,7 @@ async fn close_position(
         num_instructions: num_ixs,
         swept_subaccount,
         sweep_skipped_reason,
+        spot_assets_swept,
         slippage_bps: bound.map(|b| b.slippage_bps),
         worst_price: bound.map(|b| b.limit_price),
         slippage_warning,
@@ -854,6 +943,7 @@ pub async fn execute_reduce_inner(
         num_instructions: num_ixs,
         swept_subaccount: None,
         sweep_skipped_reason: None,
+        spot_assets_swept: Vec::new(),
         slippage_bps: bound.map(|b| b.slippage_bps),
         worst_price: bound.map(|b| b.limit_price),
         slippage_warning,
@@ -1098,6 +1188,7 @@ mod tests {
             num_instructions: 1,
             swept_subaccount: None,
             sweep_skipped_reason: None,
+            spot_assets_swept: Vec::new(),
             slippage_bps: Some(50),
             worst_price: Some(99.5),
             slippage_warning: None,

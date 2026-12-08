@@ -69,7 +69,7 @@ Margin operations, portfolio monitoring, and onboarding.
 | Skill                                                           | Description                                                              |
 | --------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | [vulcan-portfolio-intel](./vulcan-portfolio-intel/SKILL.md)     | Portfolio snapshot: cross + isolated margin totals, positions with uPnL %, resting orders, funding exposure, and optional daily/weekly performance. |
-| [vulcan-margin-operations](./vulcan-margin-operations/SKILL.md) | Deposit, withdraw, transfer, isolated margin, and collateral management. |
+| [vulcan-margin-operations](./vulcan-margin-operations/SKILL.md) | Collateral assets, deposits and withdrawals (USDC, SOL, SPL), queued withdrawals, swaps, transfers, and isolated margin. |
 | [vulcan-onboarding](./vulcan-onboarding/SKILL.md)               | First interaction and new user setup: health, paper-first path, wallet, registration, first deposit. |
 
 

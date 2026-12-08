@@ -520,11 +520,37 @@ pub async fn send_or_dry_run_with_cu_limit(
     wallet: &ResolvedSigner,
     cu_limit: u32,
 ) -> Result<Option<String>, VulcanError> {
+    send_or_dry_run_with_options(ctx, ixs, wallet, cu_limit, None).await
+}
+
+/// Compute-budget instructions prepended to every Vulcan-compiled
+/// transaction: the CU limit (capped at [`MAX_CU_LIMIT`]) and, when set, a
+/// priority fee in micro-lamports per CU.
+pub(crate) fn compute_budget_ixs(
+    cu_limit: u32,
+    cu_price_micro_lamports: Option<u64>,
+) -> Vec<solana_sdk::instruction::Instruction> {
+    use solana_compute_budget_interface::ComputeBudgetInstruction;
+    let mut ixs = vec![ComputeBudgetInstruction::set_compute_unit_limit(
+        cu_limit.min(MAX_CU_LIMIT),
+    )];
+    if let Some(price) = cu_price_micro_lamports.filter(|p| *p > 0) {
+        ixs.push(ComputeBudgetInstruction::set_compute_unit_price(price));
+    }
+    ixs
+}
+
+/// [`send_or_dry_run_with_cu_limit`] with an optional priority fee.
+pub async fn send_or_dry_run_with_options(
+    ctx: &AppContext,
+    ixs: Vec<solana_sdk::instruction::Instruction>,
+    wallet: &ResolvedSigner,
+    cu_limit: u32,
+    cu_price_micro_lamports: Option<u64>,
+) -> Result<Option<String>, VulcanError> {
     if ctx.dry_run {
         return Ok(None);
     }
-
-    let signer = wallet.transaction_signer()?;
 
     let rpc_client = ctx.rpc_client_async();
 
@@ -533,12 +559,43 @@ pub async fn send_or_dry_run_with_cu_limit(
         .await
         .map_err(|e| VulcanError::network("BLOCKHASH_FAILED", e.to_string()))?;
 
-    let cu_limit = cu_limit.min(MAX_CU_LIMIT);
-    let mut all_ixs = Vec::with_capacity(ixs.len() + 1);
-    all_ixs.push(
-        solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(cu_limit),
-    );
+    let mut all_ixs = compute_budget_ixs(cu_limit, cu_price_micro_lamports);
     all_ixs.extend(ixs);
+
+    let fee_payer = wallet.authority;
+    let mut tx = solana_sdk::transaction::Transaction::new_with_payer(&all_ixs, Some(&fee_payer));
+    tx.message.recent_blockhash = recent_blockhash;
+    let vtx = solana_sdk::transaction::VersionedTransaction::from(tx);
+
+    sign_and_submit(ctx, vtx, wallet).await
+}
+
+/// Sign a prebuilt (for example server-compiled v0 + lookup-table)
+/// transaction verbatim and submit it, with the same signer checks and
+/// `TX_STATUS_UNKNOWN` reconciliation as Vulcan-compiled transactions.
+/// Callers must validate the message first (see
+/// [`crate::commands::collateral::validate_prebuilt_transaction`]).
+pub async fn send_prebuilt_or_dry_run(
+    ctx: &AppContext,
+    vtx: solana_sdk::transaction::VersionedTransaction,
+    wallet: &ResolvedSigner,
+) -> Result<Option<String>, VulcanError> {
+    if ctx.dry_run {
+        return Ok(None);
+    }
+    sign_and_submit(ctx, vtx, wallet).await
+}
+
+/// Sign `vtx` with the active wallet and submit it. A send error that does
+/// not prove the outcome triggers one status check, so a landed transaction
+/// is reported as landed and an unknown one surfaces as
+/// [`TX_STATUS_UNKNOWN`] with its signature instead of being retried.
+async fn sign_and_submit(
+    ctx: &AppContext,
+    mut vtx: solana_sdk::transaction::VersionedTransaction,
+    wallet: &ResolvedSigner,
+) -> Result<Option<String>, VulcanError> {
+    let signer = wallet.transaction_signer()?;
 
     let fee_payer = signer.pubkey();
     if fee_payer != wallet.authority {
@@ -550,10 +607,12 @@ pub async fn send_or_dry_run_with_cu_limit(
             ),
         ));
     }
-
-    let mut tx = solana_sdk::transaction::Transaction::new_with_payer(&all_ixs, Some(&fee_payer));
-    tx.message.recent_blockhash = recent_blockhash;
-    let mut vtx = solana_sdk::transaction::VersionedTransaction::from(tx);
+    if vtx.message.static_account_keys().first() != Some(&fee_payer) {
+        return Err(VulcanError::auth(
+            "SIGNER_PUBKEY_MISMATCH",
+            "Transaction fee payer is not the active wallet authority",
+        ));
+    }
 
     let signed = signer
         .sign_transaction(&mut vtx)
@@ -574,6 +633,7 @@ pub async fn send_or_dry_run_with_cu_limit(
         )
     })?;
 
+    let rpc_client = ctx.rpc_client_async();
     let send_err = match rpc_client.send_and_confirm_transaction(&vtx).await {
         Ok(sig) => return Ok(Some(sig.to_string())),
         Err(err) => err,
@@ -1027,6 +1087,7 @@ pub async fn execute(ctx: &AppContext, cmd: TradeCommand) -> Result<(), VulcanEr
             sl,
             isolated,
             collateral,
+            collateral_asset,
             reduce_only,
             slippage_bps,
         } => {
@@ -1040,6 +1101,7 @@ pub async fn execute(ctx: &AppContext, cmd: TradeCommand) -> Result<(), VulcanEr
                 sl,
                 isolated,
                 collateral,
+                collateral_asset.as_deref(),
                 reduce_only,
                 slippage_bps,
             )
@@ -1054,6 +1116,7 @@ pub async fn execute(ctx: &AppContext, cmd: TradeCommand) -> Result<(), VulcanEr
             sl,
             isolated,
             collateral,
+            collateral_asset,
             reduce_only,
             slippage_bps,
         } => {
@@ -1067,6 +1130,7 @@ pub async fn execute(ctx: &AppContext, cmd: TradeCommand) -> Result<(), VulcanEr
                 sl,
                 isolated,
                 collateral,
+                collateral_asset.as_deref(),
                 reduce_only,
                 slippage_bps,
             )
@@ -1080,6 +1144,7 @@ pub async fn execute(ctx: &AppContext, cmd: TradeCommand) -> Result<(), VulcanEr
             sl,
             isolated,
             collateral,
+            collateral_asset,
             subaccount_index,
             reduce_only,
         } => {
@@ -1093,6 +1158,7 @@ pub async fn execute(ctx: &AppContext, cmd: TradeCommand) -> Result<(), VulcanEr
                 sl,
                 isolated,
                 collateral,
+                collateral_asset.as_deref(),
                 subaccount_index,
                 reduce_only,
             )
@@ -1106,6 +1172,7 @@ pub async fn execute(ctx: &AppContext, cmd: TradeCommand) -> Result<(), VulcanEr
             sl,
             isolated,
             collateral,
+            collateral_asset,
             subaccount_index,
             reduce_only,
         } => {
@@ -1119,6 +1186,7 @@ pub async fn execute(ctx: &AppContext, cmd: TradeCommand) -> Result<(), VulcanEr
                 sl,
                 isolated,
                 collateral,
+                collateral_asset.as_deref(),
                 subaccount_index,
                 reduce_only,
             )
@@ -1232,6 +1300,30 @@ fn isolated_collateral_flow(
         .transpose()
 }
 
+/// Isolated funding from `--collateral` and `--collateral-asset`. USDC (the
+/// default) keeps the target-level meaning of [`isolated_collateral_flow`];
+/// a spot asset moves exactly `collateral` units of it from cross margin.
+async fn resolve_isolated_collateral_flow(
+    ctx: &AppContext,
+    collateral: Option<f64>,
+    collateral_asset: Option<&str>,
+) -> Result<Option<IsolatedCollateralFlow>, VulcanError> {
+    let asset = match collateral_asset {
+        None => return isolated_collateral_flow(collateral),
+        Some(symbol) => crate::commands::margin::resolve_asset(ctx, symbol).await?,
+    };
+    if asset.is_usdc() {
+        return isolated_collateral_flow(collateral);
+    }
+    let amount = collateral.ok_or_else(|| {
+        VulcanError::validation(
+            "INVALID_COLLATERAL",
+            "--collateral-asset needs --collateral <AMOUNT>",
+        )
+    })?;
+    crate::commands::collateral::spot_isolated_collateral_flow(&asset, amount).map(Some)
+}
+
 /// Whole base lots from a caller-supplied lot count.
 fn whole_base_lots(size: f64) -> Result<u64, VulcanError> {
     if !size.is_finite() || size < 1.0 {
@@ -1339,11 +1431,13 @@ pub async fn execute_market_order_inner(
     sl: Option<f64>,
     isolated: bool,
     collateral: Option<f64>,
+    collateral_asset: Option<&str>,
     reduce_only: bool,
     slippage_bps: Option<u32>,
 ) -> Result<OrderResult, VulcanError> {
     let num_base_lots = whole_base_lots(size)?;
-    let collateral_flow = isolated_collateral_flow(collateral)?;
+    let collateral_flow =
+        resolve_isolated_collateral_flow(ctx, collateral, collateral_asset).await?;
     let (wallet, authority, trader_pda) = resolve_wallet_and_pda(ctx, None).await?;
     let bound = market_slippage_bound(ctx, symbol, side, slippage_bps).await?;
     let builder = ctx.tx_builder().await?;
@@ -1457,6 +1551,7 @@ async fn execute_market_order(
     sl: Option<f64>,
     isolated: bool,
     collateral: Option<f64>,
+    collateral_asset: Option<&str>,
     reduce_only: bool,
     slippage_bps: Option<u32>,
 ) -> Result<(), VulcanError> {
@@ -1478,6 +1573,7 @@ async fn execute_market_order(
         sl,
         isolated,
         collateral,
+        collateral_asset,
         reduce_only,
         slippage_bps,
     )
@@ -1685,6 +1781,21 @@ fn explicit_subaccount_limit_ixs(
             )?);
         }
     }
+    if let Some(IsolatedCollateralFlow::TransferSpotFromCrossMargin { token, amount }) =
+        &request.collateral
+    {
+        ixs.extend(
+            builder
+                .build_transfer_spot_collateral(
+                    authority,
+                    parent_pda,
+                    sub_key.pda(),
+                    *token,
+                    *amount,
+                )
+                .map_err(|e| VulcanError::api("BUILD_TRANSFER_FAILED", e.to_string()))?,
+        );
+    }
 
     let ticket = phoenix_rise::core::LimitOrderTicket::builder()
         .authority(authority)
@@ -1792,6 +1903,7 @@ pub async fn execute_limit_order_inner(
     sl: Option<f64>,
     isolated: bool,
     collateral: Option<f64>,
+    collateral_asset: Option<&str>,
     subaccount_index: Option<u8>,
     reduce_only: bool,
 ) -> Result<OrderResult, VulcanError> {
@@ -1814,7 +1926,8 @@ pub async fn execute_limit_order_inner(
                 price,
                 num_base_lots,
                 reduce_only,
-                collateral: isolated_collateral_flow(collateral)?,
+                collateral: resolve_isolated_collateral_flow(ctx, collateral, collateral_asset)
+                    .await?,
                 subaccount_index,
                 bracket: bracket.clone(),
             },
@@ -2051,6 +2164,7 @@ async fn execute_limit_order(
     sl: Option<f64>,
     isolated: bool,
     collateral: Option<f64>,
+    collateral_asset: Option<&str>,
     subaccount_index: Option<u8>,
     reduce_only: bool,
 ) -> Result<(), VulcanError> {
@@ -2071,6 +2185,7 @@ async fn execute_limit_order(
         sl,
         isolated,
         collateral,
+        collateral_asset,
         subaccount_index,
         reduce_only,
     )

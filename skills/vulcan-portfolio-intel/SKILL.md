@@ -55,6 +55,8 @@ When the user asks for daily, weekly, or historical performance — not for ever
 vulcan_history → { type: "pnl", limit: 50 }
 ```
 
+For lifetime deposit/withdrawal totals per asset use `{ type: "collateral-totals" }`; for past liquidations use `{ type: "liquidations", symbol?, subaccount?, limit? }`.
+
 Sum fills since the cutoff (24h or 7d) to report realized PnL. If history is empty or the call fails, say so explicitly; do **not** invent a number. Open-position uPnL is **not** daily/weekly performance — keep them separate.
 
 For agent-session activity, use:
@@ -78,7 +80,7 @@ State the basis for any "win rate" figure — currently open-position win rate f
   - `unrealized_pnl`, `initial_margin`, `maintenance_margin`.
   - `risk_state` (Safe / AtRisk / Cancellable / Liquidatable / BackstopLiquidatable / HighRisk).
   - `risk_tier`.
-  - `available_to_withdraw` — USDC only; spot collateral never adds to it.
+  - `available_to_withdraw` — USDC only; spot collateral never adds to it. Each `spot_collaterals[]` row has its own `max_withdrawable`.
   - `num_positions`, `num_open_orders`.
 - `totals` (cross + every isolated):
   - `total_collateral` (USDC), `total_spot_collateral_value`, `total_account_value`, `total_unrealized_pnl`, `num_subaccounts`.

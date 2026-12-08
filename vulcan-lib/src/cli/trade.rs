@@ -28,6 +28,11 @@ pub enum TradeCommand {
         /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
+        /// Asset funding --collateral (default USDC). For a spot asset such as
+        /// SOL, --collateral is the amount of that asset moved from cross
+        /// margin into the isolated subaccount (not a target level)
+        #[arg(long, requires = "collateral")]
+        collateral_asset: Option<String>,
         /// Reduce-only order
         #[arg(long)]
         reduce_only: bool,
@@ -60,6 +65,11 @@ pub enum TradeCommand {
         /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
+        /// Asset funding --collateral (default USDC). For a spot asset such as
+        /// SOL, --collateral is the amount of that asset moved from cross
+        /// margin into the isolated subaccount (not a target level)
+        #[arg(long, requires = "collateral")]
+        collateral_asset: Option<String>,
         /// Reduce-only order
         #[arg(long)]
         reduce_only: bool,
@@ -88,6 +98,11 @@ pub enum TradeCommand {
         /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
+        /// Asset funding --collateral (default USDC). For a spot asset such as
+        /// SOL, --collateral is the amount of that asset moved from cross
+        /// margin into the isolated subaccount (not a target level)
+        #[arg(long, requires = "collateral")]
+        collateral_asset: Option<String>,
         /// Explicit isolated subaccount index to place on
         #[arg(long, requires = "isolated")]
         subaccount_index: Option<u8>,
@@ -116,6 +131,11 @@ pub enum TradeCommand {
         /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
+        /// Asset funding --collateral (default USDC). For a spot asset such as
+        /// SOL, --collateral is the amount of that asset moved from cross
+        /// margin into the isolated subaccount (not a target level)
+        #[arg(long, requires = "collateral")]
+        collateral_asset: Option<String>,
         /// Explicit isolated subaccount index to place on
         #[arg(long, requires = "isolated")]
         subaccount_index: Option<u8>,

@@ -154,6 +154,8 @@ vulcan_trade → {
 }
 ```
 
+To fund the isolated subaccount with a spot asset instead of USDC, add `collateral_asset` (for example `"SOL"`). Then `collateral` is the exact amount of that asset moved from cross margin, in its token units, not a USDC target.
+
 ## Reduce-Only Orders
 
 To ensure an order only reduces (never increases) a position:

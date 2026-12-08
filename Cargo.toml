@@ -48,6 +48,7 @@ solana-rpc-client = ">=4.2.2, <4.4"
 solana-rpc-client-api = ">=4.2.2, <4.4"
 solana-commitment-config = "3"
 solana-compute-budget-interface = "3"
+solana-address-lookup-table-interface = { version = "3", features = ["bincode", "bytemuck"] }
 
 # Encryption
 aes-gcm = "0.10"

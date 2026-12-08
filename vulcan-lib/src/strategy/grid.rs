@@ -1421,6 +1421,7 @@ async fn place_live_isolated_level(
         true,
         collateral,
         None,
+        None,
         false,
     )
     .await

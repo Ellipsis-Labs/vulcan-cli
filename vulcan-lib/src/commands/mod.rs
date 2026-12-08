@@ -6,6 +6,7 @@
 pub mod account;
 pub mod agent;
 pub mod auth;
+pub mod collateral;
 pub mod conditional_orders;
 pub mod history;
 pub mod margin;

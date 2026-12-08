@@ -170,6 +170,10 @@ fn command_log_name(command: &Command) -> &'static str {
             MarginCommand::SyncParentToChild { .. } => "margin.sync_parent_to_child",
             MarginCommand::LeverageTiers { .. } => "margin.leverage_tiers",
             MarginCommand::AddCollateral { .. } => "margin.add_collateral",
+            MarginCommand::Assets => "margin.assets",
+            MarginCommand::WithdrawComplete { .. } => "margin.withdraw_complete",
+            MarginCommand::SweepExcess { .. } => "margin.sweep_excess",
+            MarginCommand::Swap { .. } => "margin.swap",
         },
         Command::Account(cmd) => match cmd {
             AccountCommand::Register { .. } => "account.register",
@@ -205,6 +209,8 @@ fn command_log_name(command: &Command) -> &'static str {
             HistoryCommand::Collateral { .. } => "history.collateral",
             HistoryCommand::Funding { .. } => "history.funding",
             HistoryCommand::Pnl { .. } => "history.pnl",
+            HistoryCommand::CollateralTotals => "history.collateral_totals",
+            HistoryCommand::Liquidations { .. } => "history.liquidations",
         },
         Command::Agent(_) => "agent",
         Command::Ta(cmd) => match cmd {
@@ -266,6 +272,9 @@ fn command_may_be_dangerous(command: &Command) -> bool {
                 | MarginCommand::TransferChildToParent { .. }
                 | MarginCommand::SyncParentToChild { .. }
                 | MarginCommand::AddCollateral { .. }
+                | MarginCommand::WithdrawComplete { .. }
+                | MarginCommand::SweepExcess { .. }
+                | MarginCommand::Swap { .. }
         ),
         Command::Account(cmd) => matches!(
             cmd,
@@ -355,6 +364,9 @@ fn command_should_auto_api_login(command: &Command) -> bool {
                 | MarginCommand::TransferChildToParent { .. }
                 | MarginCommand::SyncParentToChild { .. }
                 | MarginCommand::AddCollateral { .. }
+                | MarginCommand::WithdrawComplete { .. }
+                | MarginCommand::SweepExcess { .. }
+                | MarginCommand::Swap { .. }
         ),
         Command::Account(cmd) => matches!(
             cmd,
