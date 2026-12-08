@@ -1173,7 +1173,7 @@ async fn maintain_grid(
                     .ok_or_else(|| {
                         VulcanError::validation(
                             "UNKNOWN_MARKET",
-                            format!("Unknown market: {}", &config.symbol),
+                            format!("Unknown market: {}", config.symbol),
                         )
                     })?;
                 let replacements = observation
@@ -1223,7 +1223,7 @@ async fn maintain_paper_grid(
         .ok_or_else(|| {
             VulcanError::validation(
                 "UNKNOWN_MARKET",
-                format!("Unknown market: {}", &config.symbol),
+                format!("Unknown market: {}", config.symbol),
             )
         })?;
     let mut replacements = Vec::new();

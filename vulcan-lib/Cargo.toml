@@ -50,7 +50,6 @@ bincode = { workspace = true }
 
 # Output
 comfy-table = { workspace = true }
-colored     = { workspace = true }
 
 # Error handling
 anyhow   = { workspace = true }
