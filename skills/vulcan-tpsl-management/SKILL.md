@@ -125,6 +125,8 @@ vulcan_position_show → { symbol: "SOL" }
 
 Conditional trigger legs may also appear in portfolio or order views as reduce-only trigger orders (for example, `cond:` order IDs). Do not treat those as normal resting limits.
 
+Vulcan places, lists, and cancels TP/SL only as conditional orders. Legacy stop-loss orders placed by older tools do not appear in these views and cannot be cancelled through Vulcan.
+
 ## Common Mistakes
 
 1. **Wrong direction**: TP must be on the profitable side. For longs, TP > entry. For shorts, TP < entry.

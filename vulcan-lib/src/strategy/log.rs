@@ -257,6 +257,12 @@ impl StrategyRunLock {
     }
 }
 
+impl Drop for StrategyRunLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// Whether some runner currently holds the run's lock. Probes with a
 /// non-blocking lock attempt on a separate handle and releases it at once.
 pub(crate) fn run_lock_is_held(runs_dir: &Path, run_id: &str) -> bool {

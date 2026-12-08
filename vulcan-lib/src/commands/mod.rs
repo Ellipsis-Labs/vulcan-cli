@@ -14,6 +14,7 @@ pub mod paper;
 pub mod portfolio;
 pub mod position;
 pub mod setup;
+pub mod sizing;
 pub mod status;
 pub mod strategy;
 pub mod ta;

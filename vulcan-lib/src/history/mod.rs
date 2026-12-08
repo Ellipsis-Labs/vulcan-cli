@@ -3,8 +3,8 @@
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use phoenix_rise::types::prelude::{
-    CollateralHistoryQueryParams, FundingHistoryQueryParams, OrderHistoryQueryParams,
-    PnlQueryParams, PnlResolution, TradeHistoryQueryParams,
+    CollateralHistoryRequest, FundingHistoryQueryParams, OrderHistoryV2QueryParams, PnlQueryParams,
+    PnlResolution, TradeHistoryQueryParams,
 };
 use serde::Serialize;
 use solana_pubkey::Pubkey;
@@ -66,7 +66,7 @@ pub async fn orders(
     cursor: Option<&str>,
 ) -> Result<HistoryResult, VulcanError> {
     let authority = default_authority(ctx)?;
-    let mut params = OrderHistoryQueryParams::new(limit);
+    let mut params = OrderHistoryV2QueryParams::new(limit);
     if let Some(symbol) = symbol {
         params = params.with_market_symbol(symbol.to_ascii_uppercase());
     }
@@ -76,7 +76,7 @@ pub async fn orders(
     let response = ctx
         .http_client
         .orders()
-        .get_trader_order_history(&authority, params)
+        .get_user_order_history_v2(&authority, params)
         .await
         .map_err(|e| VulcanError::api("ORDER_HISTORY_FAILED", e.to_string()))?;
     Ok(HistoryResult {
@@ -98,14 +98,14 @@ pub async fn collateral(
     cursor: Option<&str>,
 ) -> Result<HistoryResult, VulcanError> {
     let authority = default_authority(ctx)?;
-    let mut params = CollateralHistoryQueryParams::new(limit);
+    let mut params = CollateralHistoryRequest::new(limit);
     if let Some(cursor) = cursor {
         params = params.with_next_cursor(cursor);
     }
     let response = ctx
         .http_client
         .collateral()
-        .get_user_collateral_history(&authority, params)
+        .get_user_collateral_history_v2(&authority, params)
         .await
         .map_err(|e| VulcanError::api("COLLATERAL_HISTORY_FAILED", e.to_string()))?;
     Ok(HistoryResult {

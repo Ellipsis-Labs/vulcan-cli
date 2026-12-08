@@ -125,8 +125,9 @@ pub static TOOLS: &[ToolDef] = &[
                 "tp": { "type": "number", "description": "Optional take-profit price" },
                 "sl": { "type": "number", "description": "Optional stop-loss price" },
                 "isolated": { "type": "boolean", "description": "Use isolated margin (dedicated collateral per position)" },
-                "collateral": { "type": "number", "description": "USDC collateral for isolated subaccount (requires isolated=true)" },
+                "collateral": { "type": "number", "description": "Target USDC collateral for the isolated subaccount (requires isolated=true); only the shortfall versus its current USDC moves from cross margin" },
                 "reduce_only": { "type": "boolean", "description": "Order can only reduce existing position" },
+                "slippage_bps": { "type": "integer", "minimum": 0, "description": "Market orders only: worst acceptable fill in basis points from the current mid (buys at most mid*(1+bps/10000), sells at least mid*(1-bps/10000)). Defaults to trading.default_slippage_bps (50)." },
                 "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
             },
             "required": ["symbol", "side", "order_type", "acknowledged"],
@@ -138,7 +139,7 @@ pub static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "vulcan_trade_multi_limit",
-        description: "Place multiple post-only limit orders (bids and asks) in a single transaction. Optional per-leg `tp` and `sl` arm a take-profit / stop-loss bracket on that leg's resulting position size; when any leg carries tp/sl the submission switches to per-leg limit-order instructions bundled in one tx (slide is ignored on that path). Sizes are BASE LOTS (NOT tokens) — see vulcan_market_info for the lot-to-token conversion.",
+        description: "Place multiple post-only limit orders (bids and asks) in a single transaction. Optional per-leg `tp` and `sl` arm a take-profit / stop-loss bracket on that leg's resulting position size; when any leg carries tp/sl the submission switches to per-leg post-only limit-order instructions with conditional TP/SL orders, bundled in one tx. Sizes are BASE LOTS (NOT tokens) — see vulcan_market_info for the lot-to-token conversion.",
         group: "trade",
         dangerous: true,
         schema: || json!({
@@ -173,7 +174,8 @@ pub static TOOLS: &[ToolDef] = &[
                         "required": ["price", "size"]
                     }
                 },
-                "slide": { "type": "boolean", "description": "Whether orders should slide to top of book if they would cross. Default false. Ignored when any leg has tp/sl.", "default": false },
+                "slide": { "type": "boolean", "description": "Whether orders should slide to top of book if they would cross. Default false. Applies to every leg, including legs with tp/sl.", "default": false },
+                "reduce_only": { "type": "boolean", "description": "Every leg may only reduce an existing position. Default false.", "default": false },
                 "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
             },
             "required": ["symbol", "bids", "asks", "acknowledged"],

@@ -58,7 +58,12 @@ pub struct AppContext {
     pub wallet_override: Option<String>,
     /// Lazily-initialized metadata (fetched on first use).
     metadata: OnceCell<PhoenixMetadata>,
+    /// Shared async RPC client, built on first use and reused so every call
+    /// shares one connection pool.
+    rpc_client: std::sync::OnceLock<Arc<AsyncRpcClient>>,
 }
+
+type AsyncRpcClient = solana_rpc_client::nonblocking::rpc_client::RpcClient;
 
 impl Clone for AppContext {
     fn clone(&self) -> Self {
@@ -79,6 +84,7 @@ impl Clone for AppContext {
             api_auth_error: self.api_auth_error.clone(),
             wallet_override: self.wallet_override.clone(),
             metadata: OnceCell::new(),
+            rpc_client: self.rpc_client.clone(),
         }
     }
 }
@@ -109,6 +115,7 @@ impl AppContext {
             api_auth_error,
             wallet_override: None,
             metadata: OnceCell::new(),
+            rpc_client: std::sync::OnceLock::new(),
         }
     }
 
@@ -183,6 +190,7 @@ impl AppContext {
             api_auth_error,
             wallet_override,
             metadata: OnceCell::new(),
+            rpc_client: std::sync::OnceLock::new(),
         })
     }
 
@@ -397,33 +405,26 @@ impl AppContext {
             })
     }
 
-    /// Async counterpart of [`rpc_client`].
-    pub fn rpc_client_async(&self) -> solana_rpc_client::nonblocking::rpc_client::RpcClient {
-        solana_rpc_client::nonblocking::rpc_client::RpcClient::new_with_commitment(
-            self.config.network.rpc_url.clone(),
-            CommitmentConfig::confirmed(),
-        )
+    /// Shared async counterpart of [`rpc_client`], built once per context.
+    pub fn rpc_client_async(&self) -> Arc<AsyncRpcClient> {
+        self.rpc_client
+            .get_or_init(|| {
+                Arc::new(AsyncRpcClient::new_with_commitment(
+                    self.config.network.rpc_url.clone(),
+                    CommitmentConfig::confirmed(),
+                ))
+            })
+            .clone()
     }
 }
 
 /// Exchange metadata from a snapshot, keeping its spot collateral registry
 /// (configs, caps and discounts) that the plain `ExchangeView` conversion drops.
 fn metadata_from_snapshot(
-    mut snapshot: ExchangeSnapshotView,
+    snapshot: ExchangeSnapshotView,
 ) -> Result<PhoenixMetadata, crate::error::VulcanError> {
-    let spot_collaterals = std::mem::take(&mut snapshot.spot_collaterals);
-    let slot = snapshot.slot;
-    let view: phoenix_rise::api::ExchangeView = snapshot.into_exchange_response().into();
-    let mut metadata = PhoenixMetadata::new(view);
-    if !spot_collaterals.is_empty() {
-        metadata
-            .apply_spot_collaterals(CollateralAssetsResponse {
-                slot: Some(slot.into()),
-                assets: spot_collaterals,
-            })
-            .map_err(|e| crate::error::VulcanError::api("SPOT_COLLATERAL_METADATA_INVALID", e))?;
-    }
-    Ok(metadata)
+    PhoenixMetadata::from_exchange_snapshot(&snapshot)
+        .map_err(|e| crate::error::VulcanError::api("SPOT_COLLATERAL_METADATA_INVALID", e))
 }
 
 fn exchange_cache_dir(vulcan_dir: &Path) -> PathBuf {

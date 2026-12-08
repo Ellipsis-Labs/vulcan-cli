@@ -3,7 +3,7 @@
 use crate::cli::strategy::{
     StrategyMarginModeArg, StrategyModeArg, StrategySideArg, TwapStartArgs,
 };
-use crate::commands::{market, paper};
+use crate::commands::{market, paper, sizing};
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::strategy::execution::{
@@ -32,6 +32,7 @@ use crate::strategy::types::{
     StrategySliceStatus, StrategyTick, StrategyWalletContext,
 };
 use chrono::Utc;
+use phoenix_rise::math::MarketCalculator;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -241,7 +242,7 @@ async fn build_twap_config(
     };
     let ticker = market::execute_ticker_inner(ctx, &symbol).await?;
     let estimated_base_lots = planned_total_base_lots(ctx, &config, ticker.mark_price).await?;
-    let estimated_tokens = base_lots_to_tokens(ctx, &symbol, estimated_base_lots as f64).await?;
+    let estimated_tokens = base_lots_to_tokens(ctx, &symbol, estimated_base_lots).await?;
     let estimated_notional = estimated_tokens * ticker.mark_price;
     config.estimated_base_lots = Some(estimated_base_lots);
     config.estimated_executable_tokens = Some(estimated_tokens);
@@ -884,22 +885,38 @@ async fn planned_total_base_lots(
     config: &TwapRunConfig,
     mark_price: f64,
 ) -> Result<u64, VulcanError> {
-    let decimals = base_lots_decimals(ctx, &config.symbol).await?;
-    let scale = 10f64.powi(decimals as i32);
-    let lots = if let Some(tokens) = config.total_tokens {
-        (tokens * scale).round()
-    } else if let Some(notional) = config.total_notional_usdc {
-        ((notional / mark_price) * scale).round()
-    } else {
-        0.0
+    let metadata = ctx.metadata().await?;
+    let calc = sizing::market_calculator(metadata, &config.symbol)?;
+    planned_total_lots(
+        calc,
+        config.total_tokens,
+        config.total_notional_usdc,
+        mark_price,
+    )
+}
+
+/// TWAP target in whole base lots, rounded down so the run never trades more
+/// than the requested tokens or notional.
+fn planned_total_lots(
+    calc: &MarketCalculator,
+    total_tokens: Option<f64>,
+    total_notional_usdc: Option<f64>,
+    mark_price: f64,
+) -> Result<u64, VulcanError> {
+    let lots = match (total_tokens, total_notional_usdc) {
+        (Some(tokens), _) => sizing::tokens_to_base_lots(calc, tokens),
+        (None, Some(notional)) => sizing::notional_to_base_lots(calc, notional, mark_price),
+        (None, None) => Err(VulcanError::validation("SIZE_TOO_SMALL", "no TWAP target")),
     };
-    if lots < 1.0 {
-        return Err(VulcanError::validation(
+    lots.map_err(|e| {
+        VulcanError::validation(
             "SIZE_TOO_SMALL",
-            "TWAP target resolves to less than one base lot",
-        ));
-    }
-    Ok(lots as u64)
+            format!(
+                "TWAP target resolves to less than one base lot: {}",
+                e.message
+            ),
+        )
+    })
 }
 
 async fn step_cap_base_lots(
@@ -910,22 +927,35 @@ async fn step_cap_base_lots(
     if !matches!(config.mode, StrategyMode::AutoExecute) {
         return Ok(None);
     }
-    let decimals = base_lots_decimals(ctx, &config.symbol).await?;
-    let scale = 10f64.powi(decimals as i32);
-    let lot_notional = mark_price / scale;
-    let lots = (config.safety_policy.max_step_notional_usdc / lot_notional).floor() as u64;
-    if lots == 0 {
-        return Err(VulcanError::validation(
+    let metadata = ctx.metadata().await?;
+    let calc = sizing::market_calculator(metadata, &config.symbol)?;
+    step_cap_lots(
+        calc,
+        &config.symbol,
+        config.safety_policy.max_step_notional_usdc,
+        mark_price,
+    )
+    .map(Some)
+}
+
+/// Most whole base lots one step may trade under `max_step_notional_usdc`.
+fn step_cap_lots(
+    calc: &MarketCalculator,
+    symbol: &str,
+    max_step_notional_usdc: f64,
+    mark_price: f64,
+) -> Result<u64, VulcanError> {
+    sizing::notional_to_base_lots(calc, max_step_notional_usdc, mark_price).map_err(|_| {
+        VulcanError::validation(
             "MAX_STEP_BELOW_LOT_SIZE",
             format!(
                 "max_step_notional_usdc {:.4} is below one base lot for {} at current mark ({:.4} USDC)",
-                config.safety_policy.max_step_notional_usdc,
-                config.symbol,
-                lot_notional
+                max_step_notional_usdc,
+                symbol,
+                sizing::base_lots_to_tokens(calc, 1) * mark_price
             ),
-        ));
-    }
-    Ok(Some(lots))
+        )
+    })
 }
 
 async fn sizing_from_lots(
@@ -934,7 +964,7 @@ async fn sizing_from_lots(
     lots: u64,
     mark_price: f64,
 ) -> Result<TwapStepSizing, VulcanError> {
-    let tokens = base_lots_to_tokens(ctx, &config.symbol, lots as f64).await?;
+    let tokens = base_lots_to_tokens(ctx, &config.symbol, lots).await?;
     let notional = tokens * mark_price;
     let planned_notional_usdc = config
         .total_notional_usdc
@@ -960,14 +990,6 @@ async fn sizing_from_lots(
         executable_base_lots: Some(lots),
         rounding_note,
     })
-}
-
-async fn base_lots_decimals(ctx: &AppContext, symbol: &str) -> Result<i8, VulcanError> {
-    let metadata = ctx.metadata().await?;
-    let market = metadata.get_market(symbol).ok_or_else(|| {
-        VulcanError::validation("UNKNOWN_MARKET", format!("Unknown market: {}", symbol))
-    })?;
-    Ok(market.base_lots_decimals)
 }
 
 fn apply_step_sizing(ledger: &mut StrategyRunLedger, tick_number: u32, sizing: &TwapStepSizing) {
@@ -1479,6 +1501,32 @@ async fn live_position_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sol_calc() -> MarketCalculator {
+        MarketCalculator::new(3, phoenix_rise::math::QuoteLotsPerBaseLotPerTick::new(1))
+    }
+
+    #[test]
+    fn twap_target_rounds_down_never_above_budget() {
+        // $1.999 at $100 is 19.99 lots; the old `.round()` planned 20 lots ($2.00).
+        assert_eq!(
+            planned_total_lots(&sol_calc(), None, Some(1.999), 100.0).unwrap(),
+            19
+        );
+        assert_eq!(
+            planned_total_lots(&sol_calc(), Some(0.0019), None, 100.0).unwrap(),
+            1
+        );
+        let err = planned_total_lots(&sol_calc(), Some(0.0004), None, 100.0).unwrap_err();
+        assert_eq!(err.code, "SIZE_TOO_SMALL");
+    }
+
+    #[test]
+    fn twap_step_cap_floors_and_rejects_sub_lot_cap() {
+        assert_eq!(step_cap_lots(&sol_calc(), "SOL", 1.999, 100.0).unwrap(), 19);
+        let err = step_cap_lots(&sol_calc(), "SOL", 0.05, 100.0).unwrap_err();
+        assert_eq!(err.code, "MAX_STEP_BELOW_LOT_SIZE");
+    }
 
     #[test]
     fn dry_run_execution_sizes_notional_slice() {

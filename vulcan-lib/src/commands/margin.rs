@@ -256,10 +256,13 @@ pub async fn execute_transfer_inner(
     to: u8,
 ) -> Result<TransferResult, VulcanError> {
     let (wallet, authority, _) = crate::commands::trade::resolve_wallet_and_pda(ctx, None).await?;
+    let trader_state =
+        crate::commands::trader_state::fetch_trader_state_snapshot(ctx, &authority, 0).await?;
     let builder = ctx.tx_builder().await?;
 
-    let src_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, 0, from);
-    let dst_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, 0, to);
+    let pda_index = trader_state.trader_pda_index;
+    let src_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, pda_index, from);
+    let dst_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, pda_index, to);
 
     let ixs = builder
         .build_transfer_collateral(authority, src_pda, dst_pda, amount)
@@ -402,8 +405,9 @@ pub async fn execute_add_collateral_inner(
     let sub_idx = subaccount.subaccount_index;
     let builder = ctx.tx_builder().await?;
 
-    let src_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, 0, 0);
-    let dst_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, 0, sub_idx);
+    let pda_index = trader_state.trader_pda_index;
+    let src_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, pda_index, 0);
+    let dst_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, pda_index, sub_idx);
 
     let ixs = builder
         .build_transfer_collateral(authority, src_pda, dst_pda, amount)
@@ -432,15 +436,14 @@ pub async fn execute_leverage_tiers_inner(
         VulcanError::validation("UNKNOWN_MARKET", format!("Unknown market: {}", symbol))
     })?;
 
+    let calc = crate::commands::sizing::market_calculator(metadata, &symbol_upper)?;
     let tiers: Vec<LeverageTierInfo> = market
         .leverage_tiers
         .iter()
         .map(|t| {
-            let max_size_str = {
-                let size = t.max_size_base_lots as f64
-                    / 10f64.powi(market.base_lots_decimals.max(0) as i32);
-                format!("{:.4}", size)
-            };
+            // Exact for negative base-lot decimals, where one lot is many tokens.
+            let max_size_str =
+                crate::commands::sizing::base_lots_to_token_string(calc, t.max_size_base_lots);
             LeverageTierInfo {
                 max_leverage: format!("{:.1}x", t.max_leverage),
                 max_size: max_size_str,

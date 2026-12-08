@@ -109,11 +109,12 @@ pub(crate) async fn execute_live_market(
         request.margin_mode == StrategyMarginMode::Isolated,
         request.isolated_collateral,
         false,
+        None,
     )
     .await?;
     order.quoted_mark = resolved.quoted_mark;
 
-    let fill_tokens = base_lots_to_tokens(ctx, request.symbol, order.size)
+    let fill_tokens = base_lots_to_tokens(ctx, request.symbol, order.size as u64)
         .await
         .ok();
     let fill_price = order.quoted_mark.or(Some(request.market.mark_price));
@@ -161,9 +162,12 @@ pub(crate) async fn execute_live_market_base_lots(
         margin_mode == StrategyMarginMode::Isolated,
         isolated_collateral,
         false,
+        None,
     )
     .await?;
-    let fill_tokens = base_lots_to_tokens(ctx, symbol, order.size).await.ok();
+    let fill_tokens = base_lots_to_tokens(ctx, symbol, order.size as u64)
+        .await
+        .ok();
     let fill_price = Some(market.mark_price);
     let mut execution = StrategyExecution {
         action: order.action,
@@ -188,13 +192,13 @@ pub(crate) async fn execute_live_market_base_lots(
 pub(crate) async fn base_lots_to_tokens(
     ctx: &AppContext,
     symbol: &str,
-    base_lots: f64,
+    base_lots: u64,
 ) -> Result<f64, VulcanError> {
     let metadata = ctx.metadata().await?;
-    let market = metadata.get_market(symbol).ok_or_else(|| {
-        VulcanError::validation("UNKNOWN_MARKET", format!("Unknown market: {}", symbol))
-    })?;
-    Ok(base_lots / 10f64.powi(market.base_lots_decimals as i32))
+    let calc = crate::commands::sizing::market_calculator(metadata, symbol)?;
+    Ok(crate::commands::sizing::base_lots_to_tokens(
+        calc, base_lots,
+    ))
 }
 
 /// Market snapshot for a strategy tick from one market-view request.

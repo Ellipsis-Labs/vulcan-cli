@@ -3,11 +3,12 @@
 //! Paper trading uses live market data but stores all account state locally. It
 //! never signs or submits Solana transactions.
 
-use crate::commands::market::{execute_info_inner, execute_orderbook_inner, execute_ticker_inner};
+use crate::commands::sizing;
 use crate::commands::trade::{TpSlInput, TpSlSize};
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use chrono::Utc;
+use phoenix_rise::math::{MarketCalculator, RoundingMode};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1110,9 +1111,17 @@ async fn resolve_paper_tpsl_levels(
         ));
     }
 
-    let info = execute_info_inner(ctx, symbol).await?;
-    let multiplier = 10f64.powi(info.base_lots_decimals as i32);
+    let metadata = ctx.metadata().await?;
+    let calc = sizing::market_calculator(metadata, symbol)?;
+    resolve_paper_tpsl_sizes(calc, inputs, position_lots)
+}
 
+/// TP/SL levels sized in whole base lots; token sizes round down.
+fn resolve_paper_tpsl_sizes(
+    calc: &MarketCalculator,
+    inputs: &[TpSlInput],
+    position_lots: u64,
+) -> Result<Vec<ResolvedPaperTpSlLevel>, VulcanError> {
     let mut out = Vec::with_capacity(inputs.len());
     for inp in inputs {
         if !inp.price.is_finite() || inp.price <= 0.0 {
@@ -1121,9 +1130,9 @@ async fn resolve_paper_tpsl_levels(
                 format!("TP/SL price must be positive, got {}", inp.price),
             ));
         }
-        let (lots, tokens) = match inp.size {
-            TpSlSize::Full => (position_lots, position_lots as f64 / multiplier),
-            TpSlSize::Lots(n) => (n, n as f64 / multiplier),
+        let lots = match inp.size {
+            TpSlSize::Full => position_lots,
+            TpSlSize::Lots(n) => n,
             TpSlSize::Tokens(t) => {
                 if !t.is_finite() || t <= 0.0 {
                     return Err(VulcanError::validation(
@@ -1131,10 +1140,14 @@ async fn resolve_paper_tpsl_levels(
                         format!("TP/SL token size must be positive, got {}", t),
                     ));
                 }
-                let lots = (t * multiplier).round() as u64;
-                (lots, lots as f64 / multiplier)
+                calc.base_units_to_lots(t, RoundingMode::Floor)
+                    .map_err(|e| {
+                        VulcanError::validation("TPSL_SIZE_INVALID", format!("{t} tokens: {e}"))
+                    })?
+                    .as_inner()
             }
         };
+        let tokens = sizing::base_lots_to_tokens(calc, lots);
         if lots == 0 {
             return Err(VulcanError::validation(
                 "TPSL_SIZE_TOO_SMALL",
@@ -1433,12 +1446,13 @@ async fn fetch_paper_price(
     ctx: &AppContext,
     symbol: &str,
 ) -> Result<PaperMarketPrice, VulcanError> {
-    let ticker = execute_ticker_inner(ctx, symbol).await?;
-    let book = execute_orderbook_inner(ctx, symbol, 1).await.ok();
+    let stats = crate::commands::market::fetch_market_stats(ctx, symbol).await?;
+    let (mark, _) = crate::commands::market::mark_and_mid_price(&stats, symbol)?;
+    let book = &stats.market.l2_orderbook;
     Ok(PaperMarketPrice {
-        mark: ticker.mark_price,
-        bid: book.as_ref().and_then(|b| b.bids.first()).map(|l| l.price),
-        ask: book.as_ref().and_then(|b| b.asks.first()).map(|l| l.price),
+        mark,
+        bid: book.bids.first().map(|&(price, _)| price),
+        ask: book.asks.first().map(|&(price, _)| price),
     })
 }
 
@@ -1448,45 +1462,42 @@ async fn resolve_size(
     input: PaperSizeInput,
     reference_price: f64,
 ) -> Result<ResolvedPaperSize, VulcanError> {
-    let provided = [
-        input.size_lots.is_some(),
-        input.tokens.is_some(),
-        input.notional_usdc.is_some(),
-    ]
-    .into_iter()
-    .filter(|v| *v)
-    .count();
-    if provided != 1 {
-        return Err(VulcanError::validation(
-            "AMBIGUOUS_SIZE",
-            "provide exactly one of size, tokens, or notional_usdc",
-        ));
-    }
-    let info = execute_info_inner(ctx, symbol).await?;
-    let multiplier = 10f64.powi(info.base_lots_decimals as i32);
-    let tokens = if let Some(lots) = input.size_lots {
-        lots / multiplier
-    } else if let Some(tokens) = input.tokens {
-        tokens
-    } else {
-        input.notional_usdc.unwrap() / reference_price
+    let metadata = ctx.metadata().await?;
+    let calc = sizing::market_calculator(metadata, symbol)?;
+    resolve_paper_size(calc, input, reference_price)
+}
+
+/// Paper order size in whole base lots. Token and notional inputs round down,
+/// so a paper fill never exceeds the requested amount or budget.
+fn resolve_paper_size(
+    calc: &MarketCalculator,
+    input: PaperSizeInput,
+    reference_price: f64,
+) -> Result<ResolvedPaperSize, VulcanError> {
+    let lots = match (input.size_lots, input.tokens, input.notional_usdc) {
+        (Some(lots), None, None) => {
+            if !lots.is_finite() || lots <= 0.0 || lots.fract() != 0.0 {
+                return Err(VulcanError::validation(
+                    "INVALID_SIZE",
+                    "paper order size must be a positive whole number of base lots",
+                ));
+            }
+            lots as u64
+        }
+        (None, Some(tokens), None) => sizing::tokens_to_base_lots(calc, tokens)?,
+        (None, None, Some(notional)) => {
+            sizing::notional_to_base_lots(calc, notional, reference_price)?
+        }
+        _ => {
+            return Err(VulcanError::validation(
+                "AMBIGUOUS_SIZE",
+                "provide exactly one of size, tokens, or notional_usdc",
+            ))
+        }
     };
-    if !tokens.is_finite() || tokens <= 0.0 {
-        return Err(VulcanError::validation(
-            "INVALID_SIZE",
-            "paper order size must be positive",
-        ));
-    }
-    let lots = (tokens * multiplier).round() as u64;
-    if lots == 0 {
-        return Err(VulcanError::validation(
-            "SIZE_TOO_SMALL",
-            "paper order size rounds to zero base lots",
-        ));
-    }
     Ok(ResolvedPaperSize {
         lots,
-        tokens: lots as f64 / multiplier,
+        tokens: sizing::base_lots_to_tokens(calc, lots),
     })
 }
 
@@ -1874,6 +1885,49 @@ fn parse_side(side: &str) -> Result<PaperSide, VulcanError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sol_calc() -> MarketCalculator {
+        MarketCalculator::new(3, phoenix_rise::math::QuoteLotsPerBaseLotPerTick::new(1))
+    }
+
+    fn size(lots: Option<f64>, tokens: Option<f64>, notional: Option<f64>) -> PaperSizeInput {
+        PaperSizeInput {
+            size_lots: lots,
+            tokens,
+            notional_usdc: notional,
+        }
+    }
+
+    #[test]
+    fn paper_size_rounds_tokens_and_notional_down() {
+        let calc = sol_calc();
+        // 0.0019 tokens is 1.9 lots; the old `.round()` filled 2 lots.
+        let r = resolve_paper_size(&calc, size(None, Some(0.0019), None), 100.0).unwrap();
+        assert_eq!(r.lots, 1);
+        // $1.999 at $100 buys 19.99 lots; never fill above the budget.
+        let r = resolve_paper_size(&calc, size(None, None, Some(1.999)), 100.0).unwrap();
+        assert_eq!(r.lots, 19);
+        assert!(r.tokens * 100.0 <= 1.999);
+    }
+
+    #[test]
+    fn paper_size_rejects_fractional_lots_and_ambiguity() {
+        let calc = sol_calc();
+        let err = resolve_paper_size(&calc, size(Some(1.5), None, None), 1.0).unwrap_err();
+        assert_eq!(err.code, "INVALID_SIZE");
+        let err = resolve_paper_size(&calc, size(Some(1.0), Some(1.0), None), 1.0).unwrap_err();
+        assert_eq!(err.code, "AMBIGUOUS_SIZE");
+    }
+
+    #[test]
+    fn paper_tpsl_token_size_rounds_down() {
+        let inputs = [TpSlInput {
+            price: 10.0,
+            size: TpSlSize::Tokens(0.0019),
+        }];
+        let levels = resolve_paper_tpsl_sizes(&sol_calc(), &inputs, 5).unwrap();
+        assert_eq!(levels[0].size_lots, 1);
+    }
 
     #[test]
     fn paper_position_nets_and_realizes_pnl() {

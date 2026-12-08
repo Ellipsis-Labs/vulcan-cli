@@ -187,10 +187,16 @@ impl VulcanMcpServer {
             "vulcan_trade_multi_limit" => {
                 let symbol = arg_str(args, "symbol")?;
                 let slide = arg_bool_or(args, "slide", false);
+                let reduce_only = arg_bool_or(args, "reduce_only", false);
                 let bids = arg_order_array(args, "bids")?;
                 let asks = arg_order_array(args, "asks")?;
                 let result = commands::trade::execute_multi_limit_order_inner(
-                    &self.ctx, &symbol, bids, asks, slide,
+                    &self.ctx,
+                    &symbol,
+                    bids,
+                    asks,
+                    slide,
+                    reduce_only,
                 )
                 .await?;
                 Ok(serde_json::to_value(result).unwrap())
@@ -834,6 +840,16 @@ impl VulcanMcpServer {
                     arg_f64_opt(args, "notional_usdc"),
                 )?;
                 let resolved = commands::trade::resolve_base_lots(&self.ctx, &symbol, spec).await?;
+                let slippage_bps = arg_u64_opt(args, "slippage_bps")
+                    .map(|bps| {
+                        u32::try_from(bps).map_err(|_| {
+                            crate::error::VulcanError::validation(
+                                "INVALID_SLIPPAGE",
+                                format!("slippage_bps out of range: {bps}"),
+                            )
+                        })
+                    })
+                    .transpose()?;
                 let mut result = commands::trade::execute_market_order_inner(
                     &self.ctx,
                     &symbol,
@@ -844,6 +860,7 @@ impl VulcanMcpServer {
                     isolated,
                     collateral,
                     reduce_only,
+                    slippage_bps,
                 )
                 .await?;
                 result.quoted_mark = resolved.quoted_mark;

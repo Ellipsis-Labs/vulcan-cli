@@ -407,6 +407,82 @@
     "STRATEGY_TX_RECONCILE_REQUIRED": {
       "category": "validation",
       "recovery": "A paused strategy run has submitted transactions with unknown outcomes. Check each listed signature and the live position/orders on-chain; for TWAP and grid, resume with an explicit --from-step once reconciled; for TA, retry resume once the transaction is confirmed or has failed on-chain. A signature the RPC cannot find stays unresolved: it does not prove the transaction never landed"
+    },
+    "AMBIGUOUS_SIZE": {
+      "category": "validation",
+      "recovery": "Provide exactly one of size (base lots), tokens, or notional_usdc"
+    },
+    "INVALID_SIZE": {
+      "category": "validation",
+      "recovery": "Pass a positive size; base-lot sizes must be whole numbers"
+    },
+    "SIZE_TOO_SMALL": {
+      "category": "validation",
+      "recovery": "Sizes round down to whole base lots and the requested amount is below one lot. Increase tokens or notional_usdc, or pass size in base lots (see `vulcan market info` for base-lot decimals)"
+    },
+    "INVALID_PRICE": {
+      "category": "validation",
+      "recovery": "Pass a positive, finite price"
+    },
+    "INVALID_MARK_PRICE": {
+      "category": "api",
+      "recovery": "The market returned no usable mark price for the slippage bound. Retry after `vulcan market ticker`, or place a limit order instead"
+    },
+    "INVALID_COLLATERAL": {
+      "category": "validation",
+      "recovery": "Pass a positive USDC amount for --collateral"
+    },
+    "INVALID_SUBACCOUNT_INDEX": {
+      "category": "validation",
+      "recovery": "Isolated orders need a subaccount index of 1 or higher; subaccount 0 is the cross-margin account"
+    },
+    "NO_AVAILABLE_SUBACCOUNT": {
+      "category": "validation",
+      "recovery": "Every isolated subaccount slot is in use. Close an isolated position or sweep an empty subaccount back to cross margin, then retry"
+    },
+    "SUBACCOUNT_IN_USE": {
+      "category": "validation",
+      "recovery": "The requested isolated subaccount holds a position in another market. Omit the subaccount index to let Vulcan pick one, or choose a free index"
+    },
+    "SUBACCOUNT_REQUIRES_ISOLATED": {
+      "category": "validation",
+      "recovery": "An explicit subaccount index only applies to isolated orders. Add --isolated or drop the subaccount index"
+    },
+    "MISSING_CROSS_SUBACCOUNT": {
+      "category": "validation",
+      "recovery": "The trader has no cross-margin subaccount 0 to fund isolated collateral from. Register and deposit first: `vulcan account register --yes`, then `vulcan margin deposit`"
+    },
+    "INSUFFICIENT_PARENT_COLLATERAL": {
+      "category": "validation",
+      "recovery": "--collateral is a target for the isolated subaccount; only the shortfall is moved from cross margin, and cross margin does not hold that much. Deposit more USDC or lower --collateral"
+    },
+    "INVALID_MARKET_PUBKEY": {
+      "category": "validation",
+      "recovery": "The exchange returned an unparseable market account key. Retry; if it persists, report a bug"
+    },
+    "BUILD_MULTI_ORDER_FAILED": {
+      "category": "api",
+      "recovery": "The SDK could not build the multi-limit order. Check level prices and sizes, then retry"
+    },
+    "INVALID_GRID_SIZE": {
+      "category": "validation",
+      "recovery": "Grid level sizes must be positive and at least one base lot after rounding down"
+    },
+    "MAX_STEP_BELOW_LOT_SIZE": {
+      "category": "validation",
+      "recovery": "max_step_notional_usdc buys less than one base lot at the current mark. Raise it or lower the slice count"
+    },
+    "TPSL_SIZE_INVALID": {
+      "category": "validation",
+      "recovery": "TP/SL token sizes must be positive and at least one base lot after rounding down"
+    },
+    "STRATEGY_MARGIN_FEASIBILITY": {
+      "category": "validation",
+      "recovery": "Available margin (effective collateral, including discounted spot collateral, minus initial margin in use) cannot cover the plan's initial margin. Lower the planned notional or deposit more collateral"
+    },
+    "TRADER_VIEW_COMPUTE_FAILED": {
+      "category": "api",
+      "recovery": "Margin could not be computed from trader state. Retry; if it persists, check `vulcan market info` for the affected market and report a bug"
     }
   }
 }

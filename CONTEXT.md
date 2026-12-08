@@ -94,6 +94,15 @@ Live market orders can also use `tokens` or `notional_usdc`. Provide exactly one
 
 When sizing market orders with `tokens` or `notional_usdc`, the trade tool resolves lot conversion internally. Still fetch portfolio state before opening exposure, and fetch ticker/orderbook when the user needs price, funding, spread, or liquidity context.
 
+Token and notional sizes always round **down** to whole base lots, so an order never exceeds the requested amount or budget. A request below one lot fails with `SIZE_TOO_SMALL` instead of being raised to one lot.
+
+## Order Protection Defaults
+
+- Live market orders, position closes, and reduces carry a worst-price bound of `trading.default_slippage_bps` from the current mark. Override it per market order with `slippage_bps` (MCP) or `--slippage-bps` (CLI). Results report `slippage_bps` and `worst_price`. If a close or reduce cannot fetch a price, it proceeds without a bound and returns `slippage_warning`.
+- Isolated `collateral` is a **target** for the isolated subaccount, not an amount to add: only the shortfall is moved from cross margin.
+- TP/SL are conditional orders only. Legacy stop-loss orders placed by older tools are not listed or cancelled by Vulcan.
+- `position close-all` and `trade cancel` with `all-markets` scope return partial results: successes plus a `failed` list with per-market `code`, `message`, and `retryable`. Re-check positions or orders for every failed market.
+
 ## Execution Reporting
 
 This contract applies to CLI, MCP, paper trading, dry runs, one-off trades, order management, margin actions, and strategies.

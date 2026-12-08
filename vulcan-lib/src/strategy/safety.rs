@@ -214,20 +214,43 @@ pub async fn validate_live_margin_feasibility(
 
     let info = market::execute_info_inner(ctx, symbol).await?;
     let max_leverage = max_leverage_for_size(&info.leverage_tiers, planned_base_lots);
-    let required_initial_margin_usdc = planned_notional_usdc / max_leverage.max(1.0);
-    let available_margin_usdc = if let Some(collateral) = isolated_collateral {
-        collateral
-    } else {
-        let margin = margin::execute_status_inner(ctx).await?;
-        parse_f64(&margin.available_to_withdraw)
-            .or_else(|| {
-                parse_f64(&margin.effective_collateral)
-                    .zip(parse_f64(&margin.initial_margin))
-                    .map(|(effective, initial)| (effective - initial).max(0.0))
-            })
-            .unwrap_or(0.0)
+    let available_margin_usdc = match isolated_collateral {
+        Some(collateral) => collateral,
+        None => {
+            let margin = margin::execute_status_inner(ctx).await?;
+            cross_available_margin(&margin.effective_collateral, &margin.initial_margin)
+        }
     };
-    let max_safe_notional_usdc = available_margin_usdc * max_leverage.max(1.0);
+    check_margin_feasibility(
+        symbol,
+        planned_notional_usdc,
+        planned_base_lots,
+        max_leverage,
+        available_margin_usdc,
+    )
+}
+
+/// Cross margin free for new positions: effective collateral (USDC plus
+/// discounted spot collateral) minus initial margin already in use. USDC-only
+/// withdrawable would report zero for an account backed only by spot
+/// collateral, so it is not used here. Unparseable values count as zero.
+fn cross_available_margin(effective_collateral: &str, initial_margin: &str) -> f64 {
+    match (parse_f64(effective_collateral), parse_f64(initial_margin)) {
+        (Some(effective), Some(initial)) => (effective - initial).max(0.0),
+        _ => 0.0,
+    }
+}
+
+fn check_margin_feasibility(
+    symbol: &str,
+    planned_notional_usdc: f64,
+    planned_base_lots: Option<u64>,
+    max_leverage: f64,
+    available_margin_usdc: f64,
+) -> Result<StrategyMarginFeasibility, VulcanError> {
+    let leverage = max_leverage.max(1.0);
+    let required_initial_margin_usdc = planned_notional_usdc / leverage;
+    let max_safe_notional_usdc = available_margin_usdc * leverage;
     if required_initial_margin_usdc > available_margin_usdc {
         return Err(VulcanError::validation(
             "STRATEGY_MARGIN_FEASIBILITY",
@@ -307,6 +330,28 @@ fn positive(name: &str, value: f64) -> Result<f64, VulcanError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spot_backed_account_with_no_usdc_has_cross_margin() {
+        // $0 USDC, 10 SOL discounted to $1,200 effective collateral. Withdrawable
+        // USDC is 0, but the account can still open positions.
+        assert_eq!(cross_available_margin("$1,200.00", "$200.00"), 1_000.0);
+        let ok = check_margin_feasibility("SOL", 5_000.0, None, 10.0, 1_000.0).unwrap();
+        assert_eq!(ok.required_initial_margin_usdc, 500.0);
+        assert_eq!(ok.max_safe_notional_usdc, 10_000.0);
+    }
+
+    #[test]
+    fn margin_in_use_above_collateral_leaves_nothing() {
+        assert_eq!(cross_available_margin("100", "150"), 0.0);
+        assert_eq!(cross_available_margin("n/a", "0"), 0.0);
+    }
+
+    #[test]
+    fn plan_above_available_margin_is_rejected() {
+        let err = check_margin_feasibility("SOL", 5_000.0, None, 10.0, 499.0).unwrap_err();
+        assert_eq!(err.code, "STRATEGY_MARGIN_FEASIBILITY");
+    }
 
     fn health(risk_state: &str) -> StrategyAccountHealth {
         StrategyAccountHealth {

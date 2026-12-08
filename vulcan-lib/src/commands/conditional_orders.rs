@@ -1,7 +1,9 @@
 //! Read-side support for Phoenix conditional orders (multi-level TP/SL).
 //!
 //! Phoenix's v1 trader-state endpoint surfaces TP/SL triggers alongside
-//! position rows. Vulcan uses that HTTP snapshot for read and display paths.
+//! position rows. Vulcan uses that HTTP snapshot for read and display paths
+//! and reads only conditional-order triggers; legacy stop-loss account
+//! triggers are deprecated and ignored.
 
 use crate::commands::trade::OrderInfo;
 use crate::commands::trader_state::{
@@ -213,16 +215,6 @@ pub(crate) fn project_trader_state_triggers_for_subaccount(
         projection.append(
             &position.symbol,
             TriggerKind::TakeProfit,
-            &position.take_profit_triggers,
-        );
-        projection.append(
-            &position.symbol,
-            TriggerKind::StopLoss,
-            &position.stop_loss_triggers,
-        );
-        projection.append(
-            &position.symbol,
-            TriggerKind::TakeProfit,
             &position.conditional_take_profit_triggers,
         );
         projection.append(
@@ -233,16 +225,6 @@ pub(crate) fn project_trader_state_triggers_for_subaccount(
     }
 
     for triggers in &subaccount.triggers {
-        projection.append(
-            &triggers.symbol,
-            TriggerKind::TakeProfit,
-            &triggers.take_profit_triggers,
-        );
-        projection.append(
-            &triggers.symbol,
-            TriggerKind::StopLoss,
-            &triggers.stop_loss_triggers,
-        );
         projection.append(
             &triggers.symbol,
             TriggerKind::TakeProfit,
@@ -397,14 +379,8 @@ fn api_side_to_rise_side(side: phoenix_rise::types::prelude::Side) -> RiseSide {
 impl TraderStateTriggerRow {
     fn order_id(&self, kind: TriggerKind) -> Option<&str> {
         match kind {
-            TriggerKind::TakeProfit => self
-                .conditional_take_profit_id
-                .as_deref()
-                .or(self.take_profit_id.as_deref()),
-            TriggerKind::StopLoss => self
-                .conditional_stop_loss_id
-                .as_deref()
-                .or(self.stop_loss_id.as_deref()),
+            TriggerKind::TakeProfit => self.conditional_take_profit_id.as_deref(),
+            TriggerKind::StopLoss => self.conditional_stop_loss_id.as_deref(),
         }
     }
 }

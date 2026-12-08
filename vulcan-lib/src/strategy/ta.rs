@@ -8,6 +8,7 @@
 //!    cooldown-locked / filter-skipped) executes its action and ends the tick.
 //! 5. Update ledger + emit `StrategyTick`.
 
+use crate::commands::sizing;
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::indicators::{self, IndicatorRequest, IndicatorSeries};
@@ -37,6 +38,7 @@ use crate::strategy::types::{
     StrategySliceStatus, StrategyTick, StrategyWalletContext,
 };
 use chrono::Utc;
+use phoenix_rise::math::MarketCalculator;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1049,7 +1051,7 @@ async fn dispatch_action(
             };
             let tokens = tokens_full * fraction;
             let lots_hint = lots_opt
-                .map(|full| ((full as f64) * fraction).round().max(1.0) as u64)
+                .map(|full| fraction_of_lots(full, *fraction))
                 .unwrap_or(0);
             let lots = lots_from_position(ctx, symbol, lots_hint, tokens).await?;
             let planned = StrategyPlannedAction {
@@ -1110,23 +1112,29 @@ async fn resolve_open_size(
     size: &SizeSpec,
     market: &StrategyMarketSnapshot,
 ) -> Result<(f64, u64), VulcanError> {
-    let decimals = base_lots_decimals(ctx, symbol).await?;
-    let scale = 10f64.powi(decimals as i32);
-    let (tokens, lots) = match size {
-        SizeSpec::Tokens(t) => {
-            let lots = (t * scale).round().max(1.0) as u64;
-            (lots as f64 / scale, lots)
-        }
-        SizeSpec::Lots(l) => {
-            let lots = *l;
-            (lots as f64 / scale, lots)
-        }
-        SizeSpec::Notional(n) => {
-            let lots = ((n / market.mark_price) * scale).round().max(1.0) as u64;
-            (lots as f64 / scale, lots)
-        }
+    let metadata = ctx.metadata().await?;
+    let calc = sizing::market_calculator(metadata, symbol)?;
+    open_size(calc, size, market.mark_price)
+}
+
+/// Entry size as (tokens, base lots). Token and notional sizes round down,
+/// and a size below one lot is an error rather than being raised to one lot.
+fn open_size(
+    calc: &MarketCalculator,
+    size: &SizeSpec,
+    mark_price: f64,
+) -> Result<(f64, u64), VulcanError> {
+    let lots = match size {
+        SizeSpec::Tokens(t) => sizing::tokens_to_base_lots(calc, *t)?,
+        SizeSpec::Lots(l) => *l,
+        SizeSpec::Notional(n) => sizing::notional_to_base_lots(calc, *n, mark_price)?,
     };
-    Ok((tokens, lots))
+    Ok((sizing::base_lots_to_tokens(calc, lots), lots))
+}
+
+/// `fraction` of `full` base lots, rounded down.
+fn fraction_of_lots(full: u64, fraction: f64) -> u64 {
+    ((full as f64) * fraction).floor() as u64
 }
 
 fn close_target(position: &StrategyPositionSnapshot) -> Option<(StrategySide, f64, Option<u64>)> {
@@ -1154,17 +1162,9 @@ async fn lots_from_position(
     if lots_hint > 0 {
         return Ok(lots_hint);
     }
-    let decimals = base_lots_decimals(ctx, symbol).await?;
-    let scale = 10f64.powi(decimals as i32);
-    Ok((tokens * scale).round().max(1.0) as u64)
-}
-
-async fn base_lots_decimals(ctx: &AppContext, symbol: &str) -> Result<i8, VulcanError> {
     let metadata = ctx.metadata().await?;
-    let market = metadata.get_market(symbol).ok_or_else(|| {
-        VulcanError::validation("UNKNOWN_MARKET", format!("Unknown market: {}", symbol))
-    })?;
-    Ok(market.base_lots_decimals)
+    let calc = sizing::market_calculator(metadata, symbol)?;
+    sizing::tokens_to_base_lots(calc, tokens)
 }
 
 fn apply_position_cap(
@@ -1727,6 +1727,33 @@ fn render_live_tick(tick: &StrategyTick) {
 mod tests {
     use super::*;
     use crate::strategy::ta_rule::TaStrategyConfig;
+
+    fn sol_calc() -> MarketCalculator {
+        MarketCalculator::new(3, phoenix_rise::math::QuoteLotsPerBaseLotPerTick::new(1))
+    }
+
+    #[test]
+    fn open_size_never_rounds_above_budget() {
+        // $1.999 at $100 is 19.99 lots; `.round()` used to size 20 lots.
+        let (tokens, lots) = open_size(&sol_calc(), &SizeSpec::Notional(1.999), 100.0).unwrap();
+        assert_eq!(lots, 19);
+        assert!(tokens * 100.0 <= 1.999);
+        let (_, lots) = open_size(&sol_calc(), &SizeSpec::Tokens(0.0019), 100.0).unwrap();
+        assert_eq!(lots, 1);
+    }
+
+    #[test]
+    fn open_size_below_one_lot_is_rejected_not_raised() {
+        // `.max(1.0)` used to turn a $0.05 budget into one $0.10 lot.
+        let err = open_size(&sol_calc(), &SizeSpec::Notional(0.05), 100.0).unwrap_err();
+        assert_eq!(err.code, "SIZE_TOO_SMALL");
+    }
+
+    #[test]
+    fn reduce_fraction_rounds_down() {
+        assert_eq!(fraction_of_lots(3, 0.5), 1);
+        assert_eq!(fraction_of_lots(1, 0.5), 0);
+    }
 
     fn config_with(max_ticks: u32, run_until_stopped: bool) -> TaRunConfig {
         TaRunConfig {

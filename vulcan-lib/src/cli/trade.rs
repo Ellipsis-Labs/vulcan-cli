@@ -25,12 +25,15 @@ pub enum TradeCommand {
         /// Use isolated margin
         #[arg(long)]
         isolated: bool,
-        /// USDC collateral for isolated subaccount
+        /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
         /// Reduce-only order
         #[arg(long)]
         reduce_only: bool,
+        /// Worst acceptable fill, in basis points from the current mid (defaults to trading.default_slippage_bps)
+        #[arg(long)]
+        slippage_bps: Option<u32>,
     },
 
     /// Place a market sell order
@@ -54,12 +57,15 @@ pub enum TradeCommand {
         /// Use isolated margin
         #[arg(long)]
         isolated: bool,
-        /// USDC collateral for isolated subaccount
+        /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
         /// Reduce-only order
         #[arg(long)]
         reduce_only: bool,
+        /// Worst acceptable fill, in basis points from the current mid (defaults to trading.default_slippage_bps)
+        #[arg(long)]
+        slippage_bps: Option<u32>,
     },
 
     /// Place a limit buy order
@@ -79,7 +85,7 @@ pub enum TradeCommand {
         /// Use isolated margin
         #[arg(long)]
         isolated: bool,
-        /// USDC collateral for isolated subaccount
+        /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
         /// Explicit isolated subaccount index to place on
@@ -107,7 +113,7 @@ pub enum TradeCommand {
         /// Use isolated margin
         #[arg(long)]
         isolated: bool,
-        /// USDC collateral for isolated subaccount
+        /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
         /// Explicit isolated subaccount index to place on

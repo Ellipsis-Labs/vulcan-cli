@@ -2,7 +2,7 @@
 
 use crate::cli::paper::{PaperOrderArgs, PaperOrderTypeArg};
 use crate::cli::strategy::GridStartArgs;
-use crate::commands::{market, paper, trade};
+use crate::commands::{market, paper, sizing, trade};
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::paper::PaperSide;
@@ -29,6 +29,7 @@ use crate::strategy::types::{
 };
 use chrono::Utc;
 use phoenix_rise::ix::types::Side;
+use phoenix_rise::math::{MarketCalculator, RoundingMode};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -297,7 +298,8 @@ async fn build_grid_config(
             "lower-price and upper-price must be positive and lower-price must be below upper-price",
         ));
     }
-    let base_lot_scale = 10f64.powi(info.base_lots_decimals as i32);
+    let metadata = ctx.metadata().await?;
+    let calc = crate::commands::sizing::market_calculator(metadata, &symbol)?;
     let safety_policy = StrategySafetyPolicy::with_overrides(
         args.max_total_notional_usdc,
         args.max_step_notional_usdc,
@@ -313,7 +315,7 @@ async fn build_grid_config(
         lower_price,
         upper_price,
         ticker.mark_price,
-        base_lot_scale,
+        calc,
     )
     .await?;
     if levels.is_empty() {
@@ -622,19 +624,15 @@ async fn build_levels(
     lower_price: f64,
     upper_price: f64,
     mark_price: f64,
-    base_lot_scale: f64,
+    calc: &MarketCalculator,
 ) -> Result<Vec<GridLevel>, VulcanError> {
     if !args.bid_levels.is_empty() || !args.ask_levels.is_empty() {
         let mut levels = Vec::new();
         for input in &args.bid_levels {
-            levels.push(
-                parse_custom_level(ctx, symbol, input, StrategySide::Buy, base_lot_scale).await?,
-            );
+            levels.push(parse_custom_level(ctx, symbol, input, StrategySide::Buy, calc).await?);
         }
         for input in &args.ask_levels {
-            levels.push(
-                parse_custom_level(ctx, symbol, input, StrategySide::Sell, base_lot_scale).await?,
-            );
+            levels.push(parse_custom_level(ctx, symbol, input, StrategySide::Sell, calc).await?);
         }
         return Ok(levels);
     }
@@ -644,8 +642,8 @@ async fn build_levels(
             "levels-per-side must be greater than zero",
         ));
     }
-    let size_lots = size_lots_per_level(args, base_lot_scale)?;
-    let tokens = size_lots as f64 / base_lot_scale;
+    let size_lots = size_lots_per_level(args, calc)?;
+    let tokens = sizing::base_lots_to_tokens(calc, size_lots);
     let spacing = (upper_price - lower_price) / (args.levels_per_side * 2) as f64;
     if spacing <= 0.0 {
         return Err(VulcanError::validation(
@@ -676,10 +674,6 @@ async fn build_levels(
             "current mark price must leave enough grid levels on both sides",
         ));
     }
-    let metadata = ctx.metadata().await?;
-    let calc = metadata.get_market_calculator(symbol).ok_or_else(|| {
-        VulcanError::validation("UNKNOWN_MARKET", format!("Unknown market: {}", symbol))
-    })?;
     let mut levels = Vec::new();
     for (idx, price) in bids.into_iter().enumerate() {
         let price = snap_price_with_calc(calc, price)?;
@@ -710,7 +704,8 @@ async fn build_levels(
     Ok(levels)
 }
 
-fn size_lots_per_level(args: &GridStartArgs, base_lot_scale: f64) -> Result<u64, VulcanError> {
+/// Per-level size in base lots; a token size rounds down to whole lots.
+fn size_lots_per_level(args: &GridStartArgs, calc: &MarketCalculator) -> Result<u64, VulcanError> {
     let lots = if let Some(lots) = args.size_lots_per_level {
         lots
     } else if let Some(tokens) = args.tokens_per_level {
@@ -720,7 +715,9 @@ fn size_lots_per_level(args: &GridStartArgs, base_lot_scale: f64) -> Result<u64,
                 "tokens-per-level must be positive",
             ));
         }
-        (tokens * base_lot_scale).round() as u64
+        calc.base_units_to_lots(tokens, RoundingMode::Floor)
+            .map_err(|e| VulcanError::validation("INVALID_GRID_SIZE", format!("{tokens}: {e}")))?
+            .as_inner()
     } else {
         return Err(VulcanError::validation(
             "MISSING_GRID_SIZE",
@@ -791,7 +788,7 @@ async fn parse_custom_level(
     symbol: &str,
     input: &str,
     side: StrategySide,
-    base_lot_scale: f64,
+    calc: &MarketCalculator,
 ) -> Result<GridLevel, VulcanError> {
     let parts = input.split(':').collect::<Vec<_>>();
     if !(2..=4).contains(&parts.len()) {
@@ -820,7 +817,7 @@ async fn parse_custom_level(
         entry_side: side,
         entry_price: validate_tick_price(ctx, symbol, price).await?,
         size_lots,
-        tokens: size_lots as f64 / base_lot_scale,
+        tokens: sizing::base_lots_to_tokens(calc, size_lots),
         take_profit_price: tp,
         stop_loss_price: sl,
         source_level_id: None,
@@ -1099,6 +1096,7 @@ async fn place_initial_grid(
                     bids,
                     asks,
                     config.slide,
+                    false,
                 )
                 .await?;
                 execution.tx_signature = result.tx_signature.clone();
@@ -2000,9 +1998,15 @@ async fn place_live_replacements(
                 sl: None,
             })
             .collect::<Vec<_>>();
-        let result =
-            trade::execute_multi_limit_order_inner(ctx, &config.symbol, bids, asks, config.slide)
-                .await?;
+        let result = trade::execute_multi_limit_order_inner(
+            ctx,
+            &config.symbol,
+            bids,
+            asks,
+            config.slide,
+            false,
+        )
+        .await?;
         first_signature = result.tx_signature.clone();
         for replacement in replacements {
             append_live_level_slice(ledger, replacement, result.tx_signature.clone());
@@ -2640,7 +2644,7 @@ mod tests {
     }
 
     #[test]
-    fn size_lots_from_tokens_rounds_to_base_lots() {
+    fn size_lots_from_tokens_rounds_down_to_base_lots() {
         let args = GridStartArgs {
             symbol: "SOL".to_string(),
             lower_price: Some(90.0),
@@ -2672,7 +2676,14 @@ mod tests {
             no_sleep: true,
             detached: false,
         };
-        assert_eq!(size_lots_per_level(&args, 100.0).unwrap(), 50);
+        let calc = MarketCalculator::new(2, phoenix_rise::math::QuoteLotsPerBaseLotPerTick::new(1));
+        assert_eq!(size_lots_per_level(&args, &calc).unwrap(), 50);
+        // 0.019 tokens is 1.9 lots: floor to 1 so a level never exceeds the request.
+        let args = GridStartArgs {
+            tokens_per_level: Some(0.019),
+            ..args
+        };
+        assert_eq!(size_lots_per_level(&args, &calc).unwrap(), 1);
     }
 
     #[test]

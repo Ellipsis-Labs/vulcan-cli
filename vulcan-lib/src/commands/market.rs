@@ -125,7 +125,9 @@ pub struct TickerResult {
     pub symbol: String,
     pub mark_price: f64,
     pub mid_price: f64,
-    pub oracle_price: f64,
+    /// Spot oracle price; omitted when the market view has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oracle_price: Option<f64>,
     pub prev_day_price: f64,
     pub change_24h_pct: f64,
     pub volume_24h_usd: f64,
@@ -453,13 +455,20 @@ pub async fn execute_info_inner(
     ctx: &AppContext,
     symbol: &str,
 ) -> Result<MarketInfoResult, VulcanError> {
-    let market = ctx
-        .http_client
-        .get_market(symbol)
-        .await
-        .map_err(|e| VulcanError::api("MARKET_FETCH_FAILED", e.to_string()))?;
+    let metadata = ctx.metadata().await?;
+    let market = metadata
+        .get_market(&symbol.to_ascii_uppercase())
+        .ok_or_else(|| {
+            VulcanError::validation("UNKNOWN_MARKET", format!("Unknown market: {}", symbol))
+        })?;
+    Ok(market_info_from_config(market))
+}
 
-    Ok(MarketInfoResult {
+/// Market info from an exchange market config.
+fn market_info_from_config(
+    market: &phoenix_rise::types::prelude::ExchangeMarketConfig,
+) -> MarketInfoResult {
+    MarketInfoResult {
         symbol: market.symbol.clone(),
         status: format!("{:?}", market.market_status),
         market_pubkey: market.market_pubkey.clone(),
@@ -479,7 +488,7 @@ pub async fn execute_info_inner(
                 max_size_base_lots: t.max_size_base_lots,
             })
             .collect(),
-    })
+    }
 }
 
 /// Mark price (falling back to the book mid) and mid price (falling back to
@@ -514,11 +523,7 @@ pub async fn execute_ticker_inner(
     );
     let stats = stats_result?;
     let (mark_price, mid_price) = mark_and_mid_price(&stats, symbol)?;
-    let oracle_price = stats
-        .market
-        .spot_price
-        .map(|p| p.price)
-        .unwrap_or(mark_price);
+    let oracle_price = stats.market.spot_price.map(|p| p.price);
 
     let mut warnings: Vec<String> = Vec::new();
     let candles = match candles_result {

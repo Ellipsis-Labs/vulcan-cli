@@ -18,7 +18,7 @@ use phoenix_rise::api::{
 };
 use phoenix_rise::math::{
     static_liquidation_price_ticks, MarketMargin, QuoteLots, SignedBaseLots, SignedQuoteLots,
-    StaticLiquidationPriceParams, Ticks, TraderPortfolio, TraderPortfolioMargin,
+    StaticLiquidationPriceParams, Ticks, TraderPortfolioMargin,
 };
 use phoenix_rise::types::prelude::{
     CollateralAssetsResponse, CooldownStatus, Decimal as UiDecimal, MarketStatsUpdate,
@@ -70,8 +70,6 @@ pub(crate) struct TraderStatePosition {
     pub(crate) virtual_quote_position_lots: String,
     pub(crate) unsettled_funding_quote_lots: String,
     pub(crate) accumulated_funding_quote_lots: String,
-    pub(crate) take_profit_triggers: Vec<TraderStateTriggerRow>,
-    pub(crate) stop_loss_triggers: Vec<TraderStateTriggerRow>,
     pub(crate) conditional_take_profit_triggers: Vec<TraderStateTriggerRow>,
     pub(crate) conditional_stop_loss_triggers: Vec<TraderStateTriggerRow>,
 }
@@ -79,8 +77,6 @@ pub(crate) struct TraderStatePosition {
 #[derive(Debug, Clone)]
 pub(crate) struct TraderStatePositionTriggers {
     pub(crate) symbol: String,
-    pub(crate) take_profit_triggers: Vec<TraderStateTriggerRow>,
-    pub(crate) stop_loss_triggers: Vec<TraderStateTriggerRow>,
     pub(crate) conditional_take_profit_triggers: Vec<TraderStateTriggerRow>,
     pub(crate) conditional_stop_loss_triggers: Vec<TraderStateTriggerRow>,
 }
@@ -106,8 +102,6 @@ pub(crate) struct TraderStateLimitOrderRow {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TraderStateTriggerRow {
-    pub(crate) take_profit_id: Option<String>,
-    pub(crate) stop_loss_id: Option<String>,
     pub(crate) conditional_take_profit_id: Option<String>,
     pub(crate) conditional_stop_loss_id: Option<String>,
     pub(crate) trigger: TraderStateTrigger,
@@ -327,22 +321,6 @@ impl TraderStatePosition {
             virtual_quote_position_lots: row.virtual_quote_position_lots.clone(),
             unsettled_funding_quote_lots: row.unsettled_funding_quote_lots.clone(),
             accumulated_funding_quote_lots: row.accumulated_funding_quote_lots.clone(),
-            take_profit_triggers: row
-                .take_profit_triggers
-                .iter()
-                .map(|t| TraderStateTriggerRow {
-                    take_profit_id: Some(t.take_profit_id.clone()),
-                    ..TraderStateTriggerRow::plain(&t.trigger, &t.status)
-                })
-                .collect(),
-            stop_loss_triggers: row
-                .stop_loss_triggers
-                .iter()
-                .map(|t| TraderStateTriggerRow {
-                    stop_loss_id: Some(t.stop_loss_id.clone()),
-                    ..TraderStateTriggerRow::plain(&t.trigger, &t.status)
-                })
-                .collect(),
             conditional_take_profit_triggers: row
                 .conditional_take_profit_triggers
                 .iter()
@@ -379,22 +357,6 @@ impl TraderStatePositionTriggers {
     fn from_sdk(symbol: &str, row: &SdkTriggerRow) -> Self {
         Self {
             symbol: symbol.to_string(),
-            take_profit_triggers: row
-                .take_profit_triggers
-                .iter()
-                .map(|t| TraderStateTriggerRow {
-                    take_profit_id: Some(t.take_profit_id.clone()),
-                    ..TraderStateTriggerRow::plain(&t.trigger, &t.status)
-                })
-                .collect(),
-            stop_loss_triggers: row
-                .stop_loss_triggers
-                .iter()
-                .map(|t| TraderStateTriggerRow {
-                    stop_loss_id: Some(t.stop_loss_id.clone()),
-                    ..TraderStateTriggerRow::plain(&t.trigger, &t.status)
-                })
-                .collect(),
             conditional_take_profit_triggers: row
                 .conditional_take_profit_triggers
                 .iter()
@@ -434,8 +396,6 @@ impl TraderStateLimitOrderRow {
 impl TraderStateTriggerRow {
     fn plain(trigger: &SdkTrigger, status: &str) -> Self {
         Self {
-            take_profit_id: None,
-            stop_loss_id: None,
             conditional_take_profit_id: None,
             conditional_stop_loss_id: None,
             trigger: TraderStateTrigger {
@@ -470,7 +430,7 @@ fn parse_open_u64(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-fn status_is_open(status: &str) -> bool {
+pub(crate) fn status_is_open(status: &str) -> bool {
     let status = status.trim();
     status.is_empty()
         || status.eq_ignore_ascii_case("active")
@@ -562,7 +522,6 @@ pub(crate) struct ComputedPositionView {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TraderStateBundle {
-    pub(crate) state: TraderStateResponse,
     pub(crate) views: Vec<ComputedTraderView>,
     pub(crate) order_data: TraderStateOrderData,
 }
@@ -592,11 +551,7 @@ async fn compute_trader_state_bundle(
     hydrate_metadata_for_trader_state(ctx, &mut metadata, &state).await?;
     let views = compute_trader_views_from_state(&authority, &state, &metadata)?;
     let order_data = project_all_trader_state_order_data(&state.snapshot, &metadata);
-    Ok(TraderStateBundle {
-        state,
-        views,
-        order_data,
-    })
+    Ok(TraderStateBundle { views, order_data })
 }
 
 pub(crate) async fn fetch_trader_state_snapshot(
@@ -871,21 +826,6 @@ async fn hydrate_metadata_for_trader_state(
     Ok(())
 }
 
-/// Margin portfolio for one subaccount, with spot collateral valued from
-/// `metadata`.
-pub(crate) fn subaccount_portfolio(
-    authority: &Pubkey,
-    trader_pda_index: u8,
-    subaccount: &SubaccountState,
-    metadata: &PhoenixMetadata,
-) -> TraderPortfolio {
-    let mut portfolio = subaccount.to_trader_portfolio_with_metadata(metadata);
-    portfolio.authority = *authority;
-    portfolio.trader_pda_index = trader_pda_index;
-    portfolio.trader_subaccount_index = subaccount.subaccount_index;
-    portfolio
-}
-
 fn spot_collateral_balances(
     subaccount: &SubaccountState,
     margin: &TraderPortfolioMargin,
@@ -941,8 +881,18 @@ pub(crate) fn compute_trader_views_from_state(
                     ),
                 )
             })?;
-        let portfolio =
-            subaccount_portfolio(authority, state.trader_pda_index, sdk_subaccount, metadata);
+        let portfolio = state
+            .trader
+            .subaccount_portfolio(subaccount.subaccount_index, metadata)
+            .ok_or_else(|| {
+                VulcanError::api(
+                    "TRADER_VIEW_COMPUTE_FAILED",
+                    format!(
+                        "Subaccount {} missing from SDK trader state",
+                        subaccount.subaccount_index
+                    ),
+                )
+            })?;
         let margin = portfolio
             .compute_margin(metadata)
             .map_err(|e| VulcanError::api("TRADER_VIEW_COMPUTE_FAILED", e.to_string()))?;
@@ -1047,11 +997,11 @@ fn compute_position_views(
             .or_else(|| margin.positions.get(&symbol_upper));
         let position_margin = market_margin.map(|m| m.margin).unwrap_or_default();
         let position_size = metadata
-            .get_perp_asset_metadata(&symbol_upper)
-            .map(|asset| {
+            .get_market_calculator(&symbol_upper)
+            .map(|calc| {
                 decimal_from_signed_base_lots(
                     SignedBaseLots::new(position.base_lots()),
-                    asset.base_lot_decimals(),
+                    calc.base_lot_decimals,
                 )
             })
             .unwrap_or_else(|| UiDecimal::from_i64_with_decimals(position.base_lots(), 0));
@@ -1084,27 +1034,13 @@ fn compute_position_views(
             take_profit_price: first_trigger_price_decimal(
                 metadata,
                 &symbol_upper,
-                &position.take_profit_triggers,
-            )
-            .or_else(|| {
-                first_trigger_price_decimal(
-                    metadata,
-                    &symbol_upper,
-                    &position.conditional_take_profit_triggers,
-                )
-            }),
+                &position.conditional_take_profit_triggers,
+            ),
             stop_loss_price: first_trigger_price_decimal(
                 metadata,
                 &symbol_upper,
-                &position.stop_loss_triggers,
-            )
-            .or_else(|| {
-                first_trigger_price_decimal(
-                    metadata,
-                    &symbol_upper,
-                    &position.conditional_stop_loss_triggers,
-                )
-            }),
+                &position.conditional_stop_loss_triggers,
+            ),
             unsettled_funding: decimal_from_signed_quote_lots(SignedQuoteLots::new(parse_i64(
                 &position.unsettled_funding_quote_lots,
             ))),
@@ -1162,14 +1098,10 @@ fn count_open_limit_orders(subaccount: &TraderStateSubaccount) -> usize {
 fn count_open_conditional_orders(subaccount: &TraderStateSubaccount) -> usize {
     let mut count = 0;
     for position in &subaccount.positions {
-        count += count_open_trigger_rows(&position.take_profit_triggers);
-        count += count_open_trigger_rows(&position.stop_loss_triggers);
         count += count_open_trigger_rows(&position.conditional_take_profit_triggers);
         count += count_open_trigger_rows(&position.conditional_stop_loss_triggers);
     }
     for triggers in &subaccount.triggers {
-        count += count_open_trigger_rows(&triggers.take_profit_triggers);
-        count += count_open_trigger_rows(&triggers.stop_loss_triggers);
         count += count_open_trigger_rows(&triggers.conditional_take_profit_triggers);
         count += count_open_trigger_rows(&triggers.conditional_stop_loss_triggers);
     }
@@ -1234,7 +1166,7 @@ pub(crate) mod tests {
         Pubkey::new_from_array([7; 32])
     }
 
-    fn state_from_json(subaccounts: &str) -> TraderStateResponse {
+    pub(crate) fn state_from_json(subaccounts: &str) -> TraderStateResponse {
         let json = format!(
             r#"{{"authority":"{}","traderPdaIndex":0,"slot":123,"slotIndex":0,
                 "snapshot":{{"version":1,"capabilities":{CAPABILITIES},
@@ -1750,9 +1682,10 @@ pub(crate) mod tests {
                    "priceTicks":"4000","priceUsd":"40","sizeRemainingLots":"5","initialSizeLots":"5",
                    "reduceOnly":false,"status":"open"}]}]}]"#,
         );
-        let subaccount = state.trader.subaccount(0).unwrap();
-
-        let portfolio = subaccount_portfolio(&authority(), 0, subaccount, &metadata(true));
+        let portfolio = state
+            .trader
+            .subaccount_portfolio(0, &metadata(true))
+            .unwrap();
 
         assert_eq!(
             portfolio.limit_orders["SOL"][0].side,

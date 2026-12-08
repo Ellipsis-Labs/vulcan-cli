@@ -52,7 +52,7 @@ vulcan_position_list → {}    # confirm position is gone
 vulcan_position_close_all → { acknowledged: true }
 ```
 
-Closes every open position across all markets and subaccounts (one market order per position). Pair with `vulcan_trade_cancel → { scope: "all-markets", acknowledged: true }` first if you also want to wipe resting orders. Verify with `vulcan_position_list → {}`.
+Closes every open position across all markets and subaccounts (one market order per position). One failure does not stop the rest: the result lists `closed` positions and a `failed` list with each market's error code and `retryable` flag. Report both, and re-check every failed market. Closes and reduces are bounded at `trading.default_slippage_bps` from mark; if no price was available the result carries `slippage_warning`. Pair with `vulcan_trade_cancel → { scope: "all-markets", acknowledged: true }` first if you also want to wipe resting orders. Verify with `vulcan_position_list → {}`.
 
 ## Reduce Position
 
