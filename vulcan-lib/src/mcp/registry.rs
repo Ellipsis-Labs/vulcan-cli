@@ -125,8 +125,10 @@ pub static TOOLS: &[ToolDef] = &[
                 "tp": { "type": "number", "description": "Optional take-profit price" },
                 "sl": { "type": "number", "description": "Optional stop-loss price" },
                 "isolated": { "type": "boolean", "description": "Use isolated margin (dedicated collateral per position)" },
-                "collateral": { "type": "number", "description": "USDC collateral for isolated subaccount (requires isolated=true)" },
+                "collateral": { "type": "number", "description": "Target USDC collateral for the isolated subaccount (requires isolated=true); only the shortfall versus its current USDC moves from cross margin. With a spot collateral_asset, the exact amount of that asset moved from cross margin" },
+                "collateral_asset": { "type": "string", "description": "Asset funding `collateral` (default USDC), e.g. SOL to fund the isolated subaccount with native SOL from cross margin" },
                 "reduce_only": { "type": "boolean", "description": "Order can only reduce existing position" },
+                "slippage_bps": { "type": "integer", "minimum": 0, "description": "Market orders only: worst acceptable fill in basis points from the current mid (buys at most mid*(1+bps/10000), sells at least mid*(1-bps/10000)). Defaults to trading.default_slippage_bps (50)." },
                 "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
             },
             "required": ["symbol", "side", "order_type", "acknowledged"],
@@ -138,7 +140,7 @@ pub static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "vulcan_trade_multi_limit",
-        description: "Place multiple post-only limit orders (bids and asks) in a single transaction. Optional per-leg `tp` and `sl` arm a take-profit / stop-loss bracket on that leg's resulting position size; when any leg carries tp/sl the submission switches to per-leg limit-order instructions bundled in one tx (slide is ignored on that path). Sizes are BASE LOTS (NOT tokens) — see vulcan_market_info for the lot-to-token conversion.",
+        description: "Place multiple post-only limit orders (bids and asks) in a single transaction. Optional per-leg `tp` and `sl` arm a take-profit / stop-loss bracket on that leg's resulting position size; when any leg carries tp/sl the submission switches to per-leg post-only limit-order instructions with conditional TP/SL orders, bundled in one tx. Sizes are BASE LOTS (NOT tokens) — see vulcan_market_info for the lot-to-token conversion.",
         group: "trade",
         dangerous: true,
         schema: || json!({
@@ -173,7 +175,8 @@ pub static TOOLS: &[ToolDef] = &[
                         "required": ["price", "size"]
                     }
                 },
-                "slide": { "type": "boolean", "description": "Whether orders should slide to top of book if they would cross. Default false. Ignored when any leg has tp/sl.", "default": false },
+                "slide": { "type": "boolean", "description": "Whether orders should slide to top of book if they would cross. Default false. Applies to every leg, including legs with tp/sl.", "default": false },
+                "reduce_only": { "type": "boolean", "description": "Every leg may only reduce an existing position. Default false.", "default": false },
                 "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
             },
             "required": ["symbol", "bids", "asks", "acknowledged"],
@@ -341,32 +344,51 @@ pub static TOOLS: &[ToolDef] = &[
         auth_required: true,
     },
     ToolDef {
+        name: "vulcan_margin_assets",
+        description: "List accepted collateral assets (USDC, native SOL, SPL tokens): decimals, mint, margin discount bounds, current LTV, per-trader and global caps, current global balance, deposit headroom, and pricing source.",
+        group: "margin",
+        dangerous: false,
+        schema: || json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        command: "vulcan margin assets",
+        example: "vulcan margin assets -o json",
+        auth_required: false,
+    },
+    ToolDef {
         name: "vulcan_margin_deposit",
-        description: "Deposit USDC collateral into the trading account.",
+        description: "Deposit collateral: USDC (default), native SOL, or an accepted SPL asset (see vulcan_margin_assets). Spot deposits are checked against the remaining collateral cap and wallet balance; amounts convert to exact atoms.",
         group: "margin",
         dangerous: true,
         schema: || json!({
             "type": "object",
             "properties": {
-                "amount": { "type": "number", "description": "USDC amount to deposit" },
+                "amount": { "type": "number", "description": "Amount in token units of `asset` (e.g. 100 USDC, 0.5 SOL)" },
+                "asset": { "type": "string", "description": "Collateral asset symbol; default USDC" },
+                "subaccount": { "type": "integer", "description": "Subaccount to credit; default 0 (cross-margin)" },
                 "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
             },
             "required": ["amount", "acknowledged"],
             "additionalProperties": false
         }),
         command: "vulcan margin deposit",
-        example: "vulcan margin deposit 100 --yes -o json",
+        example: "vulcan margin deposit 0.5 --asset SOL --yes -o json",
         auth_required: true,
     },
     ToolDef {
         name: "vulcan_margin_withdraw",
-        description: "Withdraw USDC collateral from the trading account.",
+        description: "Withdraw collateral: USDC (default), native SOL, or an accepted SPL asset. Spot withdrawals are checked against the margin-allowed max_withdrawable. When instant USDC withdrawals are unavailable, pass queued=true to submit a queued request, then call vulcan_margin_withdraw_complete once it is processed.",
         group: "margin",
         dangerous: true,
         schema: || json!({
             "type": "object",
             "properties": {
-                "amount": { "type": "number", "description": "USDC amount to withdraw" },
+                "amount": { "type": "number", "description": "Amount in token units of `asset`" },
+                "asset": { "type": "string", "description": "Collateral asset symbol; default USDC" },
+                "subaccount": { "type": "integer", "description": "Subaccount to withdraw from; default 0 (cross-margin)" },
+                "queued": { "type": "boolean", "description": "USDC only: submit only the queued withdrawal request" },
                 "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
             },
             "required": ["amount", "acknowledged"],
@@ -377,8 +399,68 @@ pub static TOOLS: &[ToolDef] = &[
         auth_required: true,
     },
     ToolDef {
+        name: "vulcan_margin_withdraw_complete",
+        description: "Complete a processed queued USDC withdrawal: convert the wallet's Phoenix collateral tokens back to USDC. Omit amount to convert the whole balance.",
+        group: "margin",
+        dangerous: true,
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "amount": { "type": "number", "description": "USDC amount to convert; default the whole Phoenix-token balance" },
+                "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
+            },
+            "required": ["acknowledged"],
+            "additionalProperties": false
+        }),
+        command: "vulcan margin withdraw-complete",
+        example: "vulcan margin withdraw-complete 50 --yes -o json",
+        auth_required: true,
+    },
+    ToolDef {
+        name: "vulcan_margin_sweep_excess",
+        description: "Sync a spot collateral asset and withdraw any uncounted excess (units above the collateral caps, with no margin value) back to the wallet. Margin-free.",
+        group: "margin",
+        dangerous: true,
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "asset": { "type": "string", "description": "Spot collateral asset symbol, e.g. SOL" },
+                "subaccount": { "type": "integer", "description": "Subaccount to sweep; default 0" },
+                "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
+            },
+            "required": ["asset", "acknowledged"],
+            "additionalProperties": false
+        }),
+        command: "vulcan margin sweep-excess",
+        example: "vulcan margin sweep-excess --asset SOL --yes -o json",
+        auth_required: true,
+    },
+    ToolDef {
+        name: "vulcan_margin_swap",
+        description: "Swap one cross-margin collateral asset for another (e.g. USDC -> SOL) through the Phoenix swap route. The server-built v0 transaction is checked locally (slippage floor, input amount, margin-transition and locked-deposit preflight, signer) before signing. Cross-margin (subaccount 0) only.",
+        group: "margin",
+        dangerous: true,
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "from_asset": { "type": "string", "description": "Asset to sell, e.g. USDC" },
+                "to_asset": { "type": "string", "description": "Asset to buy, e.g. SOL" },
+                "amount": { "type": "number", "description": "Exact input amount in token units of from_asset" },
+                "subaccount": { "type": "integer", "description": "Must be 0 (cross-margin)" },
+                "slippage_bps": { "type": "integer", "description": "Slippage tolerance in bps; default from config" },
+                "priority_fee_micro_lamports": { "type": "integer", "description": "Optional priority fee (micro-lamports per CU)" },
+                "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
+            },
+            "required": ["from_asset", "to_asset", "amount", "acknowledged"],
+            "additionalProperties": false
+        }),
+        command: "vulcan margin swap",
+        example: "vulcan margin swap --from USDC --to SOL --amount 25 --yes -o json",
+        auth_required: true,
+    },
+    ToolDef {
         name: "vulcan_margin_transfer",
-        description: "Transfer collateral between subaccounts (e.g., cross-margin to isolated).",
+        description: "Transfer collateral (USDC or a spot asset) between subaccounts (e.g., cross-margin to isolated). Spot transfers are checked against the source's max_withdrawable.",
         group: "margin",
         dangerous: true,
         schema: || json!({
@@ -386,32 +468,35 @@ pub static TOOLS: &[ToolDef] = &[
             "properties": {
                 "from_subaccount": { "type": "integer", "description": "Source subaccount index (0 = cross-margin)" },
                 "to_subaccount": { "type": "integer", "description": "Destination subaccount index" },
-                "amount": { "type": "number", "description": "USDC amount to transfer" },
+                "amount": { "type": "number", "description": "Amount in token units of `asset`" },
+                "asset": { "type": "string", "description": "Collateral asset symbol; default USDC" },
                 "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
             },
             "required": ["from_subaccount", "to_subaccount", "amount", "acknowledged"],
             "additionalProperties": false
         }),
         command: "vulcan margin transfer",
-        example: "vulcan margin transfer --from 0 --to 1 --amount 50 --yes -o json",
+        example: "vulcan margin transfer 50 --from 0 --to 1 --yes -o json",
         auth_required: true,
     },
     ToolDef {
         name: "vulcan_margin_transfer_child_to_parent",
-        description: "Sweep all collateral from a child (isolated) subaccount back to cross-margin.",
+        description: "Sweep all collateral (USDC and every held spot asset) from a child (isolated) subaccount back to cross-margin. A negative child quote balance is covered from cross-margin first unless cover_debt=false.",
         group: "margin",
         dangerous: true,
         schema: || json!({
             "type": "object",
             "properties": {
                 "child_subaccount": { "type": "integer", "description": "Child subaccount index to sweep" },
+                "cover_debt": { "type": "boolean", "description": "Cover a negative child quote balance from cross-margin so spot collateral sweeps; default true" },
+                "skip_realloc_trader": { "type": "boolean", "description": "Skip the parent ReallocTrader (maintenance-mode sweeps); default false" },
                 "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
             },
             "required": ["child_subaccount", "acknowledged"],
             "additionalProperties": false
         }),
-        command: "vulcan margin sweep",
-        example: "vulcan margin sweep --child 1 --yes -o json",
+        command: "vulcan margin transfer-child-to-parent",
+        example: "vulcan margin transfer-child-to-parent --child 1 --yes -o json",
         auth_required: true,
     },
     ToolDef {
@@ -428,8 +513,8 @@ pub static TOOLS: &[ToolDef] = &[
             "required": ["child_subaccount", "acknowledged"],
             "additionalProperties": false
         }),
-        command: "vulcan margin sync",
-        example: "vulcan margin sync --child 1 --yes -o json",
+        command: "vulcan margin sync-parent-to-child",
+        example: "vulcan margin sync-parent-to-child --child 1 --yes -o json",
         auth_required: true,
     },
     ToolDef {
@@ -452,21 +537,22 @@ pub static TOOLS: &[ToolDef] = &[
 
     ToolDef {
         name: "vulcan_margin_add_collateral",
-        description: "Add USDC collateral to an isolated position by symbol. Transfers from cross-margin to the isolated subaccount.",
+        description: "Add collateral (USDC or a spot asset) to an isolated position by symbol. Transfers from cross-margin to the isolated subaccount.",
         group: "margin",
         dangerous: true,
         schema: || json!({
             "type": "object",
             "properties": {
                 "symbol": { "type": "string", "description": "Market symbol of the isolated position, e.g. SOL" },
-                "amount": { "type": "number", "description": "USDC amount to add" },
+                "amount": { "type": "number", "description": "Amount in token units of `asset`" },
+                "asset": { "type": "string", "description": "Collateral asset symbol; default USDC" },
                 "acknowledged": { "type": "boolean", "description": "Must be true to confirm this dangerous operation" }
             },
             "required": ["symbol", "amount", "acknowledged"],
             "additionalProperties": false
         }),
         command: "vulcan margin add-collateral",
-        example: "vulcan margin add-collateral SOL --amount 25 --yes -o json",
+        example: "vulcan margin add-collateral SOL 25 --yes -o json",
         auth_required: true,
     },
 
@@ -514,14 +600,15 @@ pub static TOOLS: &[ToolDef] = &[
     // ── History (read-only) ────────────────────────────────────────────
     ToolDef {
         name: "vulcan_history",
-        description: "Get Phoenix/Rise trader history. `type` selects: trades (fills), orders, collateral, funding, or pnl.",
+        description: "Get Phoenix/Rise trader history. `type` selects: trades (fills), orders, collateral, collateral-totals (lifetime deposit/withdrawal totals per asset), liquidations, funding, or pnl.",
         group: "history",
         dangerous: false,
         schema: || json!({
             "type": "object",
             "properties": {
-                "type": { "type": "string", "enum": ["trades", "orders", "collateral", "funding", "pnl"], "description": "Which history feed to query" },
-                "symbol": { "type": "string", "description": "Filter by market symbol (ignored for collateral and pnl)" },
+                "type": { "type": "string", "enum": ["trades", "orders", "collateral", "collateral-totals", "liquidations", "funding", "pnl"], "description": "Which history feed to query" },
+                "symbol": { "type": "string", "description": "Filter by market symbol (ignored for collateral, collateral-totals and pnl)" },
+                "subaccount": { "type": "integer", "description": "Liquidations only: filter by subaccount index" },
                 "resolution": { "type": "string", "description": "PnL only: 1m, 5m, 15m, 1h, 4h, 1d, 1w, 1M", "default": "1h" },
                 "limit": { "type": "integer", "description": "Max results to return", "default": 20 },
                 "cursor": { "type": "string", "description": "Pagination cursor for history feeds that support it" }
@@ -529,7 +616,7 @@ pub static TOOLS: &[ToolDef] = &[
             "required": ["type"],
             "additionalProperties": false
         }),
-        command: "vulcan history <trades|orders|collateral|funding|pnl>",
+        command: "vulcan history <trades|orders|collateral|collateral-totals|liquidations|funding|pnl>",
         example: "vulcan history trades --symbol SOL --limit 100 -o json",
         auth_required: true,
     },
@@ -893,13 +980,15 @@ pub static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "vulcan_account_register",
-        description: "Register and onboard a trader account via /v1/referral/activate-tx. Omit referral_code to register with the default code.",
+        description: "Register and onboard the cross-margin trader account. Without referral_code, uses Phoenix builder onboarding (build-register-ixs / send-register-ixs): the active wallet pays fees and rent and the trader authority does not sign. With referral_code, uses /v1/referral/activate-tx.",
         group: "account",
         dangerous: true,
         schema: || json!({
             "type": "object",
             "properties": {
-                "referral_code": { "type": "string", "description": "Referral code (optional; the default code is used when omitted)" },
+                "referral_code": { "type": "string", "description": "Referral code (optional). When omitted, registers through builder onboarding with no referral code." },
+                "max_positions": { "type": "integer", "minimum": 32, "maximum": 128, "description": "Max positions for the cross-margin trader account (default 128)" },
+                "trader_authority": { "type": "string", "description": "Trader authority pubkey to register (default: active wallet). May be off-curve, such as a PDA; the active wallet pays. Not supported with referral_code." },
                 "acknowledged": { "type": "boolean", "description": "Must be true to execute" }
             },
             "required": ["acknowledged"],

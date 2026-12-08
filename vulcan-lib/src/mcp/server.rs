@@ -187,10 +187,16 @@ impl VulcanMcpServer {
             "vulcan_trade_multi_limit" => {
                 let symbol = arg_str(args, "symbol")?;
                 let slide = arg_bool_or(args, "slide", false);
+                let reduce_only = arg_bool_or(args, "reduce_only", false);
                 let bids = arg_order_array(args, "bids")?;
                 let asks = arg_order_array(args, "asks")?;
                 let result = commands::trade::execute_multi_limit_order_inner(
-                    &self.ctx, &symbol, bids, asks, slide,
+                    &self.ctx,
+                    &symbol,
+                    bids,
+                    asks,
+                    slide,
+                    reduce_only,
                 )
                 .await?;
                 Ok(serde_json::to_value(result).unwrap())
@@ -278,41 +284,88 @@ impl VulcanMcpServer {
                 let result = commands::margin::execute_status_inner(&self.ctx).await?;
                 Ok(serde_json::to_value(result).unwrap())
             }
+            "vulcan_margin_assets" => {
+                let result = commands::margin::execute_assets_inner(&self.ctx).await?;
+                Ok(serde_json::to_value(result).unwrap())
+            }
             "vulcan_margin_deposit" => {
-                let amount = arg_f64(args, "amount")?;
-                let result =
-                    commands::margin::execute_deposit_withdraw_inner(&self.ctx, amount, true)
-                        .await?;
+                let req = commands::margin::CollateralMoveRequest {
+                    amount: arg_f64(args, "amount")?,
+                    asset: arg_str_or(args, "asset", "USDC"),
+                    subaccount: arg_u8_or(args, "subaccount", 0)?,
+                    queued: false,
+                };
+                let result = commands::margin::execute_deposit_inner(&self.ctx, &req).await?;
                 Ok(serde_json::to_value(result).unwrap())
             }
             "vulcan_margin_withdraw" => {
-                let amount = arg_f64(args, "amount")?;
+                let req = commands::margin::CollateralMoveRequest {
+                    amount: arg_f64(args, "amount")?,
+                    asset: arg_str_or(args, "asset", "USDC"),
+                    subaccount: arg_u8_or(args, "subaccount", 0)?,
+                    queued: arg_bool_or(args, "queued", false),
+                };
+                let result = commands::margin::execute_withdraw_inner(&self.ctx, &req).await?;
+                Ok(serde_json::to_value(result).unwrap())
+            }
+            "vulcan_margin_withdraw_complete" => {
+                let amount = arg_f64_present(args, "amount")?;
                 let result =
-                    commands::margin::execute_deposit_withdraw_inner(&self.ctx, amount, false)
+                    commands::margin::execute_withdraw_complete_inner(&self.ctx, amount).await?;
+                Ok(serde_json::to_value(result).unwrap())
+            }
+            "vulcan_margin_sweep_excess" => {
+                let asset = arg_str(args, "asset")?;
+                let subaccount = arg_u8_or(args, "subaccount", 0)?;
+                let result =
+                    commands::margin::execute_sweep_excess_inner(&self.ctx, &asset, subaccount)
                         .await?;
+                Ok(serde_json::to_value(result).unwrap())
+            }
+            "vulcan_margin_swap" => {
+                let req = commands::margin::SwapRequest {
+                    from: arg_str(args, "from_asset")?,
+                    to: arg_str(args, "to_asset")?,
+                    amount: arg_f64(args, "amount")?,
+                    subaccount: arg_u8_or(args, "subaccount", 0)?,
+                    slippage_bps: arg_u32_opt(args, "slippage_bps")
+                        .map(|bps| u16::try_from(bps).unwrap_or(u16::MAX)),
+                    priority_fee_micro_lamports: arg_u64_opt(args, "priority_fee_micro_lamports"),
+                };
+                let result = commands::margin::execute_swap_inner(&self.ctx, &req).await?;
                 Ok(serde_json::to_value(result).unwrap())
             }
             "vulcan_margin_transfer" => {
                 let from = arg_u8(args, "from_subaccount")?;
                 let to = arg_u8(args, "to_subaccount")?;
                 let amount = arg_f64(args, "amount")?;
-                let result =
-                    commands::margin::execute_transfer_inner(&self.ctx, amount, from, to).await?;
+                let asset = arg_str_or(args, "asset", "USDC");
+                let result = commands::margin::execute_transfer_asset_inner(
+                    &self.ctx, &asset, amount, from, to,
+                )
+                .await?;
                 Ok(serde_json::to_value(result).unwrap())
             }
             "vulcan_margin_add_collateral" => {
                 let symbol = arg_str(args, "symbol")?;
                 let amount = arg_f64(args, "amount")?;
-                let result =
-                    commands::margin::execute_add_collateral_inner(&self.ctx, &symbol, amount)
-                        .await?;
+                let asset = arg_str_or(args, "asset", "USDC");
+                let result = commands::margin::execute_add_collateral_inner(
+                    &self.ctx, &symbol, amount, &asset,
+                )
+                .await?;
                 Ok(serde_json::to_value(result).unwrap())
             }
             "vulcan_margin_transfer_child_to_parent" => {
                 let child = arg_u8(args, "child_subaccount")?;
-                let result =
-                    commands::margin::execute_transfer_child_to_parent_inner(&self.ctx, child)
-                        .await?;
+                let options = commands::collateral::ChildSweepOptions {
+                    cover_debt: arg_bool_or(args, "cover_debt", true),
+                    skip_realloc_trader: arg_bool_or(args, "skip_realloc_trader", false),
+                };
+                let result = commands::margin::execute_transfer_child_to_parent_inner(
+                    &self.ctx, child, options,
+                )
+                .await?;
                 Ok(serde_json::to_value(result).unwrap())
             }
             "vulcan_margin_sync_parent_to_child" => {
@@ -384,6 +437,21 @@ impl VulcanMcpServer {
                         .await?
                     }
                     "pnl" => crate::history::pnl(&self.ctx, &resolution, limit).await?,
+                    "collateral-totals" | "collateral_totals" => {
+                        crate::history::collateral_totals(&self.ctx).await?
+                    }
+                    "liquidations" => {
+                        let subaccount = arg_u32_opt(args, "subaccount")
+                            .map(|v| u8::try_from(v).unwrap_or(u8::MAX));
+                        crate::history::liquidations(
+                            &self.ctx,
+                            symbol.as_deref(),
+                            subaccount,
+                            limit,
+                            cursor.as_deref(),
+                        )
+                        .await?
+                    }
                     other => {
                         return Err(crate::error::VulcanError::validation(
                             "INVALID_HISTORY_TYPE",
@@ -765,9 +833,21 @@ impl VulcanMcpServer {
                         "Access and invite codes are no longer supported. Pass referral_code, or omit it to register via builder onboarding.",
                     ));
                 }
-                let referral_code = arg_str_opt(args, "referral_code");
-                let result =
-                    commands::account::execute_register_inner(&self.ctx, referral_code).await?;
+                let max_positions = match arg_u64_opt(args, "max_positions") {
+                    Some(value) => Some(u32::try_from(value).map_err(|_| {
+                        crate::error::VulcanError::validation(
+                            "INVALID_MAX_POSITIONS",
+                            format!("max_positions must be between 32 and 128, got {value}"),
+                        )
+                    })?),
+                    None => None,
+                };
+                let options = commands::account::RegisterOptions {
+                    referral_code: arg_str_opt(args, "referral_code"),
+                    max_positions,
+                    trader_authority: arg_str_opt(args, "trader_authority"),
+                };
+                let result = commands::account::execute_register_inner(&self.ctx, options).await?;
                 Ok(serde_json::to_value(result).unwrap())
             }
 
@@ -812,6 +892,7 @@ impl VulcanMcpServer {
         let sl = arg_f64_opt(args, "sl");
         let isolated = arg_bool_or(args, "isolated", false);
         let collateral = arg_f64_opt(args, "collateral");
+        let collateral_asset = arg_str_opt(args, "collateral_asset");
         let reduce_only = arg_bool_or(args, "reduce_only", false);
 
         match order_type.as_str() {
@@ -822,6 +903,16 @@ impl VulcanMcpServer {
                     arg_f64_opt(args, "notional_usdc"),
                 )?;
                 let resolved = commands::trade::resolve_base_lots(&self.ctx, &symbol, spec).await?;
+                let slippage_bps = arg_u64_opt(args, "slippage_bps")
+                    .map(|bps| {
+                        u32::try_from(bps).map_err(|_| {
+                            crate::error::VulcanError::validation(
+                                "INVALID_SLIPPAGE",
+                                format!("slippage_bps out of range: {bps}"),
+                            )
+                        })
+                    })
+                    .transpose()?;
                 let mut result = commands::trade::execute_market_order_inner(
                     &self.ctx,
                     &symbol,
@@ -831,7 +922,9 @@ impl VulcanMcpServer {
                     sl,
                     isolated,
                     collateral,
+                    collateral_asset.as_deref(),
                     reduce_only,
+                    slippage_bps,
                 )
                 .await?;
                 result.quoted_mark = resolved.quoted_mark;
@@ -858,6 +951,7 @@ impl VulcanMcpServer {
                     sl,
                     isolated,
                     collateral,
+                    collateral_asset.as_deref(),
                     None,
                     reduce_only,
                 )
@@ -1503,6 +1597,15 @@ fn arg_f64(args: &Value, key: &str) -> Result<f64, crate::error::VulcanError> {
         })
 }
 
+/// An optional number: absent or `null` is `None`; any other value must
+/// parse, so a malformed value is an error rather than silently omitted.
+fn arg_f64_present(args: &Value, key: &str) -> Result<Option<f64>, crate::error::VulcanError> {
+    if args.get(key).is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    arg_f64(args, key).map(Some)
+}
+
 fn arg_f64_opt(args: &Value, key: &str) -> Option<f64> {
     args.get(key).and_then(|v| {
         v.as_f64()
@@ -1549,7 +1652,7 @@ fn arg_u32_opt(args: &Value, key: &str) -> Option<u32> {
     args.get(key).and_then(|v| {
         v.as_u64()
             .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-            .map(|v| v as u32)
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
     })
 }
 
@@ -1592,13 +1695,12 @@ fn arg_bool_or(args: &Value, key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-fn arg_u8(args: &Value, key: &str) -> Result<u8, crate::error::VulcanError> {
+fn arg_u64_required(args: &Value, key: &str) -> Result<u64, crate::error::VulcanError> {
     args.get(key)
         .and_then(|v| {
             v.as_u64()
                 .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
         })
-        .map(|v| v as u8)
         .ok_or_else(|| {
             crate::error::VulcanError::validation(
                 "MISSING_ARG",
@@ -1607,19 +1709,37 @@ fn arg_u8(args: &Value, key: &str) -> Result<u8, crate::error::VulcanError> {
         })
 }
 
+fn arg_u8(args: &Value, key: &str) -> Result<u8, crate::error::VulcanError> {
+    let v = arg_u64_required(args, key)?;
+    u8::try_from(v).map_err(|_| {
+        crate::error::VulcanError::validation(
+            "INVALID_ARG",
+            format!(
+                "Argument '{key}' must be between 0 and {}, got {v}",
+                u8::MAX
+            ),
+        )
+    })
+}
+
+fn arg_u8_or(args: &Value, key: &str, default: u8) -> Result<u8, crate::error::VulcanError> {
+    if args.get(key).is_none_or(Value::is_null) {
+        return Ok(default);
+    }
+    arg_u8(args, key)
+}
+
 fn arg_u32(args: &Value, key: &str) -> Result<u32, crate::error::VulcanError> {
-    args.get(key)
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-        })
-        .map(|v| v as u32)
-        .ok_or_else(|| {
-            crate::error::VulcanError::validation(
-                "MISSING_ARG",
-                format!("Required argument '{}' is missing or not a number", key),
-            )
-        })
+    let v = arg_u64_required(args, key)?;
+    u32::try_from(v).map_err(|_| {
+        crate::error::VulcanError::validation(
+            "INVALID_ARG",
+            format!(
+                "Argument '{key}' must be between 0 and {}, got {v}",
+                u32::MAX
+            ),
+        )
+    })
 }
 
 fn arg_order_array(
@@ -1739,8 +1859,41 @@ fn arg_tpsl_levels(
 
 #[cfg(test)]
 mod tests {
+    use super::{arg_f64_present, arg_u32, arg_u32_opt, arg_u8, arg_u8_or};
     use std::collections::HashSet;
     use std::path::PathBuf;
+
+    #[test]
+    fn integer_args_reject_out_of_range_values_instead_of_wrapping() {
+        let args = serde_json::json!({
+            "ok8": 255, "big8": 256, "str8": "256",
+            "ok32": u32::MAX, "big32": u64::from(u32::MAX) + 1,
+        });
+        assert_eq!(arg_u8(&args, "ok8").unwrap(), 255);
+        // 256 used to wrap to 0, i.e. the cross-margin subaccount.
+        assert_eq!(arg_u8(&args, "big8").unwrap_err().code, "INVALID_ARG");
+        assert_eq!(arg_u8(&args, "str8").unwrap_err().code, "INVALID_ARG");
+        assert_eq!(arg_u8_or(&args, "big8", 0).unwrap_err().code, "INVALID_ARG");
+        assert_eq!(arg_u8(&args, "missing").unwrap_err().code, "MISSING_ARG");
+        assert_eq!(arg_u32(&args, "ok32").unwrap(), u32::MAX);
+        assert_eq!(arg_u32(&args, "big32").unwrap_err().code, "INVALID_ARG");
+        assert_eq!(arg_u32_opt(&args, "big32"), Some(u32::MAX));
+    }
+
+    #[test]
+    fn optional_amount_rejects_malformed_values() {
+        // A malformed withdraw-complete amount must not read as "convert
+        // the whole balance".
+        let args = serde_json::json!({
+            "null": null, "num": 1.5, "str": "2.5", "bad": "abc", "bool": true,
+        });
+        assert_eq!(arg_f64_present(&args, "absent").unwrap(), None);
+        assert_eq!(arg_f64_present(&args, "null").unwrap(), None);
+        assert_eq!(arg_f64_present(&args, "num").unwrap(), Some(1.5));
+        assert_eq!(arg_f64_present(&args, "str").unwrap(), Some(2.5));
+        assert!(arg_f64_present(&args, "bad").is_err());
+        assert!(arg_f64_present(&args, "bool").is_err());
+    }
 
     #[test]
     fn tool_catalog_cli_version_matches_crate() {

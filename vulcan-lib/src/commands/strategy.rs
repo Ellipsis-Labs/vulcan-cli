@@ -5,10 +5,10 @@ use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::output::{render_success, TableRenderable};
 use crate::strategy::{
-    clear_control_request, default_strategy_runs_dir, list_run_summaries, load_run_ledger,
-    load_run_report, read_run_ticks, run_ledger_path, write_control_request, write_run_ledger,
-    GridRunResult, StrategyControlAction, StrategyControlRequest, StrategyRunLedger,
-    StrategyRunReport, StrategyRunSummary, StrategyTick, TwapRunResult,
+    default_strategy_runs_dir, list_run_summaries, load_run_ledger, load_run_report,
+    read_run_ticks, run_ledger_path, write_control_request, write_run_ledger, GridRunResult,
+    StrategyControlAction, StrategyControlRequest, StrategyRunLedger, StrategyRunReport,
+    StrategyRunSummary, StrategyTick, TwapRunResult,
 };
 use chrono::Utc;
 use std::fs;
@@ -126,7 +126,6 @@ pub async fn execute(ctx: &AppContext, cmd: StrategyCommand) -> Result<(), Vulca
             from_step,
             no_sleep,
         }) => {
-            clear_control_request(&default_strategy_runs_dir(&ctx.vulcan_dir), &run_id)?;
             let result =
                 crate::strategy::twap::resume_twap(ctx, &run_id, from_step, no_sleep).await?;
             render_success(
@@ -159,7 +158,6 @@ pub async fn execute(ctx: &AppContext, cmd: StrategyCommand) -> Result<(), Vulca
             from_step,
             no_sleep,
         }) => {
-            clear_control_request(&default_strategy_runs_dir(&ctx.vulcan_dir), &run_id)?;
             let result =
                 crate::strategy::grid::resume_grid(ctx, &run_id, from_step, no_sleep).await?;
             render_success(
@@ -189,7 +187,6 @@ pub async fn execute(ctx: &AppContext, cmd: StrategyCommand) -> Result<(), Vulca
             }
         }
         StrategyCommand::Ta(TaCommand::Resume { run_id, no_sleep }) => {
-            clear_control_request(&default_strategy_runs_dir(&ctx.vulcan_dir), &run_id)?;
             let result = crate::strategy::ta::resume_ta(ctx, &run_id, no_sleep).await?;
             render_success(
                 ctx.output_format,
@@ -271,7 +268,6 @@ pub async fn execute(ctx: &AppContext, cmd: StrategyCommand) -> Result<(), Vulca
             from_step,
             no_sleep,
         } => {
-            clear_control_request(&default_strategy_runs_dir(&ctx.vulcan_dir), &run_id)?;
             let ledger = load_run_ledger(&default_strategy_runs_dir(&ctx.vulcan_dir), &run_id)?;
             match ledger.strategy.as_str() {
                 "twap" => {
@@ -568,7 +564,8 @@ pub async fn wait_next_tick(
 
 fn runner_lock_status(runs_dir: &std::path::Path, run_id: &str) -> StrategyRunnerLockStatus {
     let path = crate::strategy::run_lock_path(runs_dir, run_id);
-    if !path.exists() {
+    // The lock file outlives its runner; only a held OS lock means one is live.
+    if !crate::strategy::log::run_lock_is_held(runs_dir, run_id) {
         return StrategyRunnerLockStatus {
             present: false,
             path: Some(path.to_string_lossy().to_string()),
@@ -1833,6 +1830,7 @@ mod tests {
             slices: Vec::new(),
             last_updated_at: (Utc::now() - chrono::Duration::seconds(5)).to_rfc3339(),
             pause_reason: None,
+            unknown_tx_outcomes: Vec::new(),
             safety_policy: None,
         };
 

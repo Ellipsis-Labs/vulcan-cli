@@ -55,6 +55,8 @@ When the user asks for daily, weekly, or historical performance — not for ever
 vulcan_history → { type: "pnl", limit: 50 }
 ```
 
+For lifetime deposit/withdrawal totals per asset use `{ type: "collateral-totals" }`; for past liquidations use `{ type: "liquidations", symbol?, subaccount?, limit? }`.
+
 Sum fills since the cutoff (24h or 7d) to report realized PnL. If history is empty or the call fails, say so explicitly; do **not** invent a number. Open-position uPnL is **not** daily/weekly performance — keep them separate.
 
 For agent-session activity, use:
@@ -72,15 +74,16 @@ State the basis for any "win rate" figure — currently open-position win rate f
 
 - `margin` (cross subaccount 0):
   - `collateral_balance` — USDC parked in cross.
-  - `effective_collateral` — collateral + discounted uPnL + unsettled funding.
-  - `portfolio_value` — collateral + uPnL (cross only).
+  - `effective_collateral` — USDC + discounted spot collateral + discounted uPnL + unsettled funding.
+  - `spot_collateral_value`, `spot_collaterals[]` — non-USDC collateral such as SOL (`symbol`, `balance` in tokens, `value_usd`, `collateral_value_usd`, `retained_bps`, `priced`). A trader with 0 USDC can still trade against spot collateral.
+  - `portfolio_value` — collateral + spot notional + uPnL (cross only).
   - `unrealized_pnl`, `initial_margin`, `maintenance_margin`.
   - `risk_state` (Safe / AtRisk / Cancellable / Liquidatable / BackstopLiquidatable / HighRisk).
   - `risk_tier`.
-  - `available_to_withdraw`.
+  - `available_to_withdraw` — USDC only; spot collateral never adds to it. Each `spot_collaterals[]` row has its own `max_withdrawable`.
   - `num_positions`, `num_open_orders`.
 - `totals` (cross + every isolated):
-  - `total_collateral`, `total_account_value`, `total_unrealized_pnl`, `num_subaccounts`.
+  - `total_collateral` (USDC), `total_spot_collateral_value`, `total_account_value`, `total_unrealized_pnl`, `num_subaccounts`.
   - **Always prefer `total_account_value` over cross-only `portfolio_value`** when reporting "account value" — otherwise collateral parked in isolated subaccounts is invisible.
 - `isolated_subaccounts[]`:
   - `subaccount_index`, `symbol`, `collateral_balance`, `effective_collateral`, `portfolio_value`, `unrealized_pnl`, `initial_margin`, `maintenance_margin`.

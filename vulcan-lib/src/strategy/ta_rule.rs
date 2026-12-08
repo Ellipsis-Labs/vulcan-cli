@@ -245,7 +245,7 @@ impl Cadence {
     }
 }
 
-fn timeframe_seconds(tf: &str) -> Option<u64> {
+pub(crate) fn timeframe_seconds(tf: &str) -> Option<u64> {
     match tf {
         "1m" => Some(60),
         "5m" => Some(300),

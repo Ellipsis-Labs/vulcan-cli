@@ -12,14 +12,14 @@ use solana_keychain::{
     CdpSigner, CdpSignerConfig, CrossmintSigner, CrossmintSignerConfig, DfnsSigner,
     DfnsSignerConfig, GcpKmsSigner, GcpKmsSignerConfig, MemorySigner, OpenfortSigner,
     OpenfortSignerConfig, ParaSigner, ParaSignerConfig, PrivyAuthorizationRequestExpiry,
-    PrivySigner, PrivySignerConfig, Signer as KeychainSigner, SolanaSigner, TurnkeySigner,
-    TurnkeySignerConfig, VaultSigner, VaultSignerConfig,
+    PrivySigner, PrivySignerConfig, Signer as KeychainSigner, SolanaSigner, TransactionSigner,
+    TurnkeySigner, TurnkeySignerConfig, VaultSigner, VaultSignerConfig,
 };
 use solana_pubkey::Pubkey;
 use std::str::FromStr;
 use std::sync::Arc;
 
-type DynSigner = dyn SolanaSigner;
+pub(crate) type DynSigner = KeychainSigner;
 
 #[derive(Clone)]
 pub struct ResolvedSigner {
@@ -54,10 +54,10 @@ impl ResolvedSigner {
                 key_name,
             } => KeychainSigner::Vault(
                 VaultSigner::from_config(VaultSignerConfig {
-                    vault_addr,
+                    api_base_url: vault_addr,
                     token: env_secret(&token_env)?,
                     key_name,
-                    pubkey: wallet_file.public_key.clone(),
+                    public_key: wallet_file.public_key.clone(),
                     http_client_config: None,
                 })
                 .map_err(signer_init_failed)?,
@@ -124,7 +124,8 @@ impl ResolvedSigner {
                     http_client_config: None,
                     authorization_context: None,
                     authorization_request_expiry: PrivyAuthorizationRequestExpiry::Default,
-                });
+                })
+                .map_err(signer_init_failed)?;
                 signer.init().await.map_err(signer_init_failed)?;
                 KeychainSigner::Privy(signer)
             }
@@ -139,6 +140,7 @@ impl ResolvedSigner {
                     api_key_secret: env_secret(&api_key_secret_env)?,
                     wallet_secret: env_secret(&wallet_secret_env)?,
                     address: wallet_file.public_key.clone(),
+                    network: None,
                     api_base_url,
                     http_client_config: None,
                 })
@@ -192,7 +194,8 @@ impl ResolvedSigner {
                     wallet_id,
                     api_base_url,
                     http_client_config: None,
-                });
+                })
+                .map_err(signer_init_failed)?;
                 signer.init().await.map_err(signer_init_failed)?;
                 KeychainSigner::Dfns(signer)
             }
@@ -261,7 +264,7 @@ impl ResolvedSigner {
         Ok(Self::new(
             wallet_name,
             authority,
-            Some(Arc::new(signer) as Arc<DynSigner>),
+            Some(Arc::new(KeychainSigner::Memory(signer))),
         ))
     }
 
@@ -293,6 +296,15 @@ impl ResolvedSigner {
             VulcanError::auth(
                 "SIGNER_REQUIRED",
                 "A live signer is required for this operation. Dry-run authority metadata cannot sign.",
+            )
+        })
+    }
+
+    pub fn transaction_signer(&self) -> Result<&dyn TransactionSigner, VulcanError> {
+        self.signer()?.as_transaction_signer().ok_or_else(|| {
+            VulcanError::auth(
+                "SIGNER_UNSUPPORTED_FOR_LOCAL_TX",
+                "This wallet signer broadcasts server-side and cannot return a locally signed transaction.",
             )
         })
     }

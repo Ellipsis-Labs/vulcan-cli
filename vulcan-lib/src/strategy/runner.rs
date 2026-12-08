@@ -1,11 +1,13 @@
 //! Generic strategy ledger lifecycle helpers.
 
+use crate::commands::trade::{ObservedSignatureStatus, TX_STATUS_UNKNOWN};
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::output::OutputFormat;
 use crate::strategy::log::write_tick;
 use crate::strategy::types::{
     StrategyExecution, StrategyLedgerTotals, StrategyRunLedger, StrategySliceStatus, StrategyTick,
+    StrategyUnknownTxOutcome,
 };
 use chrono::Utc;
 use serde::Serialize;
@@ -233,21 +235,356 @@ fn format_tick_progress(tick: &StrategyTick) -> String {
     }
 }
 
+/// First step that still needs sending. A `submitted` step with a signature
+/// went on-chain (its fill may still be reconciling) and is never resent.
 #[allow(dead_code)]
 pub(crate) fn next_incomplete_step(ledger: &StrategyRunLedger) -> Option<u32> {
     ledger
         .slices
         .iter()
         .find(|step| {
-            !matches!(
-                step.status,
-                StrategySliceStatus::Filled
-                    | StrategySliceStatus::Replaced
-                    | StrategySliceStatus::Cancelled
-                    | StrategySliceStatus::Finalized
-                    | StrategySliceStatus::Skipped
-                    | StrategySliceStatus::Failed
-            )
+            let sent = step.status == StrategySliceStatus::Submitted && step.tx_signature.is_some();
+            !sent
+                && !matches!(
+                    step.status,
+                    StrategySliceStatus::Filled
+                        | StrategySliceStatus::Replaced
+                        | StrategySliceStatus::Cancelled
+                        | StrategySliceStatus::Finalized
+                        | StrategySliceStatus::Skipped
+                        | StrategySliceStatus::Failed
+                )
         })
         .map(|step| step.index)
+}
+
+/// Pause reason for a `confirm_each` run after one slice or firing executes.
+pub(crate) const CONFIRM_EACH_PAUSE_REASON: &str =
+    "confirm_each: awaiting explicit resume for next slice";
+
+/// Record `err` on the ledger when it is a `TX_STATUS_UNKNOWN` carrying a
+/// signature. Returns the pause reason to use, or `None` for other errors.
+pub(crate) fn record_unknown_tx_outcome(
+    ledger: &mut StrategyRunLedger,
+    err: &VulcanError,
+    step: Option<u32>,
+) -> Option<String> {
+    if err.code != TX_STATUS_UNKNOWN {
+        return None;
+    }
+    let tx_signature = err.tx_signature.clone()?;
+    let reason = format!("{}: {}", err.code, err.message);
+    if !ledger
+        .unknown_tx_outcomes
+        .iter()
+        .any(|outcome| outcome.tx_signature == tx_signature)
+    {
+        ledger.unknown_tx_outcomes.push(StrategyUnknownTxOutcome {
+            tx_signature,
+            step,
+            recorded_at: Utc::now().to_rfc3339(),
+            note: reason.clone(),
+        });
+    }
+    Some(reason)
+}
+
+/// What a resume learned about one unknown-outcome transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnknownTxResolution {
+    Landed,
+    NotLanded(String),
+    StillUnknown(String),
+}
+
+/// Only an on-chain confirmation settles a transaction. A signature the RPC
+/// does not return stays unknown however old it is: a lagging or
+/// non-archival node can omit a landed transaction, and blockhash expiry only
+/// rules out a future landing, not a past one.
+pub(crate) fn classify_unknown_tx(observed: ObservedSignatureStatus) -> UnknownTxResolution {
+    match observed {
+        ObservedSignatureStatus::Landed => UnknownTxResolution::Landed,
+        ObservedSignatureStatus::Failed(err) => {
+            UnknownTxResolution::NotLanded(format!("failed on-chain: {err}"))
+        }
+        ObservedSignatureStatus::NotFound => UnknownTxResolution::StillUnknown(
+            "not found on-chain; an absent signature does not prove the transaction never landed"
+                .to_string(),
+        ),
+        ObservedSignatureStatus::Pending => {
+            UnknownTxResolution::StillUnknown("seen but not yet confirmed".to_string())
+        }
+        ObservedSignatureStatus::Unavailable(err) => {
+            UnknownTxResolution::StillUnknown(format!("status check failed: {err}"))
+        }
+    }
+}
+
+/// Look up every recorded unknown-outcome transaction on-chain once.
+pub(crate) async fn resolve_unknown_tx_outcomes(
+    ctx: &AppContext,
+    ledger: &StrategyRunLedger,
+) -> Vec<(StrategyUnknownTxOutcome, UnknownTxResolution)> {
+    let rpc_client = ctx.rpc_client_async();
+    let mut resolved = Vec::with_capacity(ledger.unknown_tx_outcomes.len());
+    for outcome in &ledger.unknown_tx_outcomes {
+        let observed = match outcome
+            .tx_signature
+            .parse::<solana_sdk::signature::Signature>()
+        {
+            Ok(sig) => {
+                crate::commands::trade::observe_signature_status(&rpc_client, &sig, true).await
+            }
+            Err(err) => ObservedSignatureStatus::Unavailable(format!("invalid signature: {err}")),
+        };
+        let resolution = classify_unknown_tx(observed);
+        resolved.push((outcome.clone(), resolution));
+    }
+    resolved
+}
+
+/// Error for a resume blocked by unreconciled transactions.
+pub(crate) fn reconcile_required_error(
+    run_id: &str,
+    pending: &[(StrategyUnknownTxOutcome, String)],
+    remedy: &str,
+) -> VulcanError {
+    let details = pending
+        .iter()
+        .map(|(outcome, why)| {
+            let step = outcome
+                .step
+                .map(|step| format!(" (step {step})"))
+                .unwrap_or_default();
+            format!("{}{}: {}", outcome.tx_signature, step, why)
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    VulcanError::validation(
+        "STRATEGY_TX_RECONCILE_REQUIRED",
+        format!(
+            "strategy run {run_id} has submitted transactions with unknown outcomes: {details}. {remedy}"
+        ),
+    )
+}
+
+/// Apply a resolution to the slice that submitted the transaction.
+/// `not_landed_status` is the status that makes the slice safe to handle
+/// again (e.g. `Ready` for a TWAP slice whose tx failed on-chain).
+pub(crate) fn apply_unknown_tx_resolution(
+    ledger: &mut StrategyRunLedger,
+    outcome: &StrategyUnknownTxOutcome,
+    resolution: &UnknownTxResolution,
+    landed_status: StrategySliceStatus,
+    not_landed_status: StrategySliceStatus,
+) {
+    let now = Utc::now().to_rfc3339();
+    ledger
+        .unknown_tx_outcomes
+        .retain(|recorded| recorded.tx_signature != outcome.tx_signature);
+    let Some(slice) = ledger.slices.iter_mut().find(|slice| {
+        slice.tx_signature.as_deref() == Some(outcome.tx_signature.as_str())
+            || (outcome.step.is_some() && Some(slice.index) == outcome.step)
+    }) else {
+        return;
+    };
+    slice.updated_at = now.clone();
+    slice.pause_reason = None;
+    slice.error_code = None;
+    match resolution {
+        UnknownTxResolution::Landed => {
+            // The fill size is unknown until history reconciles it; never
+            // book the planned size, which overstates a partial fill.
+            slice.status = landed_status;
+            slice
+                .tx_signature
+                .get_or_insert_with(|| outcome.tx_signature.clone());
+            slice.submitted_at.get_or_insert(now);
+            slice.note = Some(format!(
+                "tx {} confirmed on-chain at resume; fill pending history reconciliation",
+                outcome.tx_signature
+            ));
+        }
+        UnknownTxResolution::NotLanded(why) => {
+            slice.status = not_landed_status;
+            slice.note = Some(format!("tx {} {why}", outcome.tx_signature));
+        }
+        UnknownTxResolution::StillUnknown(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strategy::types::{StrategyLedgerSlice, StrategyMode, StrategySide};
+
+    fn slice(index: u32) -> StrategyLedgerSlice {
+        StrategyLedgerSlice {
+            index,
+            scheduled_at: "2026-05-09T00:00:00Z".to_string(),
+            planned_notional_usdc: Some(10.0),
+            planned_tokens: None,
+            executable_notional_usdc: Some(10.0),
+            executable_tokens: Some(0.2),
+            executable_base_lots: Some(200),
+            status: StrategySliceStatus::Planned,
+            tx_signature: None,
+            fill_id: None,
+            fill_price: None,
+            fill_tokens: None,
+            fill_notional_usdc: None,
+            fee: None,
+            submitted_at: None,
+            filled_at: None,
+            updated_at: "2026-05-09T00:00:00Z".to_string(),
+            pause_reason: None,
+            error_code: None,
+            note: None,
+            rounding_note: None,
+            metadata: None,
+        }
+    }
+
+    fn ledger() -> StrategyRunLedger {
+        StrategyRunLedger {
+            run_id: "run".to_string(),
+            strategy: "twap".to_string(),
+            run_label: None,
+            wallet: None,
+            symbol: "SOL".to_string(),
+            side: StrategySide::Buy,
+            mode: StrategyMode::AutoExecute,
+            started_at: "2026-05-09T00:00:00Z".to_string(),
+            completed_at: None,
+            status: "running".to_string(),
+            interval_seconds: 60,
+            run_until_stopped: false,
+            stale_after_seconds: None,
+            slices_total: 2,
+            totals: StrategyLedgerTotals::default(),
+            slices: vec![slice(1), slice(2)],
+            last_updated_at: "2026-05-09T00:00:00Z".to_string(),
+            pause_reason: None,
+            safety_policy: None,
+            unknown_tx_outcomes: Vec::new(),
+        }
+    }
+
+    /// Ledger whose step 1 submitted `sig` and then hit `TX_STATUS_UNKNOWN`.
+    fn ledger_with_unknown_step_one() -> StrategyRunLedger {
+        let mut ledger = ledger();
+        let err = VulcanError::tx_failed(TX_STATUS_UNKNOWN, "transaction sig outcome unknown")
+            .with_tx_signature("sig");
+        let reason = record_unknown_tx_outcome(&mut ledger, &err, Some(1));
+        assert!(reason.unwrap().starts_with(TX_STATUS_UNKNOWN));
+        update_ledger_step(
+            &mut ledger,
+            1,
+            StrategySliceStatus::Paused,
+            &StrategyExecution {
+                action: "error".to_string(),
+                tx_signature: Some("sig".to_string()),
+                note: Some(format!("{TX_STATUS_UNKNOWN}: unknown")),
+                ..Default::default()
+            },
+        );
+        ledger
+    }
+
+    #[test]
+    fn only_status_unknown_errors_with_a_signature_are_recorded() {
+        let mut ledger = ledger();
+        let send_failed =
+            VulcanError::tx_failed("TX_SEND_FAILED", "rejected").with_tx_signature("a");
+        assert!(record_unknown_tx_outcome(&mut ledger, &send_failed, Some(1)).is_none());
+        let unsigned = VulcanError::tx_failed(TX_STATUS_UNKNOWN, "no signature");
+        assert!(record_unknown_tx_outcome(&mut ledger, &unsigned, Some(1)).is_none());
+        assert!(ledger.unknown_tx_outcomes.is_empty());
+
+        let ledger = ledger_with_unknown_step_one();
+        assert_eq!(ledger.unknown_tx_outcomes[0].tx_signature, "sig");
+        assert_eq!(ledger.unknown_tx_outcomes[0].step, Some(1));
+        assert_eq!(
+            ledger.slices[0].error_code.as_deref(),
+            Some(TX_STATUS_UNKNOWN)
+        );
+    }
+
+    #[test]
+    fn only_an_onchain_error_settles_a_tx_as_not_landed() {
+        // An absent signature is never "not landed", however old: a lagging
+        // RPC can omit a landed tx, and auto-resending it would double-trade.
+        assert!(matches!(
+            classify_unknown_tx(ObservedSignatureStatus::NotFound),
+            UnknownTxResolution::StillUnknown(_)
+        ));
+        assert!(matches!(
+            classify_unknown_tx(ObservedSignatureStatus::Pending),
+            UnknownTxResolution::StillUnknown(_)
+        ));
+        assert!(matches!(
+            classify_unknown_tx(ObservedSignatureStatus::Unavailable("rpc".to_string())),
+            UnknownTxResolution::StillUnknown(_)
+        ));
+        assert_eq!(
+            classify_unknown_tx(ObservedSignatureStatus::Landed),
+            UnknownTxResolution::Landed
+        );
+        assert!(matches!(
+            classify_unknown_tx(ObservedSignatureStatus::Failed("err".to_string())),
+            UnknownTxResolution::NotLanded(_)
+        ));
+    }
+
+    #[test]
+    fn landed_unknown_slice_is_submitted_without_a_fabricated_fill_and_not_resent() {
+        let mut ledger = ledger_with_unknown_step_one();
+        let outcome = ledger.unknown_tx_outcomes[0].clone();
+        apply_unknown_tx_resolution(
+            &mut ledger,
+            &outcome,
+            &UnknownTxResolution::Landed,
+            StrategySliceStatus::Submitted,
+            StrategySliceStatus::Ready,
+        );
+        recompute_ledger_totals(&mut ledger);
+
+        assert!(ledger.unknown_tx_outcomes.is_empty());
+        assert_eq!(ledger.slices[0].status, StrategySliceStatus::Submitted);
+        assert_eq!(ledger.slices[0].fill_tokens, None);
+        assert_eq!(ledger.slices[0].fill_notional_usdc, None);
+        assert_eq!(ledger.totals.filled_tokens, 0.0);
+        assert_eq!(ledger.totals.submitted_count, 1);
+        assert_eq!(next_incomplete_step(&ledger), Some(2));
+    }
+
+    #[test]
+    fn unlanded_unknown_slice_is_ready_to_resend() {
+        let mut ledger = ledger_with_unknown_step_one();
+        let outcome = ledger.unknown_tx_outcomes[0].clone();
+        apply_unknown_tx_resolution(
+            &mut ledger,
+            &outcome,
+            &UnknownTxResolution::NotLanded("failed on-chain".to_string()),
+            StrategySliceStatus::Submitted,
+            StrategySliceStatus::Ready,
+        );
+
+        assert!(ledger.unknown_tx_outcomes.is_empty());
+        assert_eq!(ledger.slices[0].status, StrategySliceStatus::Ready);
+        assert_eq!(ledger.slices[0].error_code, None);
+        assert_eq!(next_incomplete_step(&ledger), Some(1));
+    }
+
+    #[test]
+    fn reconcile_required_error_names_signature_and_step() {
+        let ledger = ledger_with_unknown_step_one();
+        let err = reconcile_required_error(
+            "run",
+            &[(ledger.unknown_tx_outcomes[0].clone(), "pending".to_string())],
+            "remedy",
+        );
+        assert_eq!(err.code, "STRATEGY_TX_RECONCILE_REQUIRED");
+        assert!(err.message.contains("sig (step 1): pending"));
+    }
 }

@@ -18,7 +18,55 @@
     },
     "ACCESS_CODE_REMOVED": {
       "category": "validation",
-      "recovery": "Access and invite codes are no longer supported. Pass referral_code, or omit it to register with the default referral code"
+      "recovery": "Access and invite codes are no longer supported. Pass referral_code if you have one, or omit it to register through builder onboarding"
+    },
+    "INVALID_MAX_POSITIONS": {
+      "category": "validation",
+      "recovery": "Pass max_positions between 32 and 128, or omit it for the 128-position default"
+    },
+    "INVALID_TRADER_AUTHORITY": {
+      "category": "validation",
+      "recovery": "Pass trader_authority as a base58 Solana public key, or omit it to register the active wallet"
+    },
+    "REFERRAL_REQUIRES_WALLET_AUTHORITY": {
+      "category": "validation",
+      "recovery": "A referral code registers only the active wallet. Drop trader_authority, or drop referral_code to use builder onboarding"
+    },
+    "BUILD_REGISTER_IXS_FAILED": {
+      "category": "api",
+      "recovery": "Phoenix could not build the onboarding instructions. Check `vulcan status`, then retry registration"
+    },
+    "SEND_REGISTER_IXS_FAILED": {
+      "category": "api",
+      "recovery": "Phoenix rejected the onboarding transaction. Run `vulcan account info` to see whether registration landed before retrying"
+    },
+    "REGISTER_API_MISMATCH": {
+      "category": "api",
+      "recovery": "The onboarding API returned instructions that differ from the RegisterTrader/OnboardTraderDelegated pair Vulcan builds for this trader, fee payer and max positions (or an unbounded compute-budget fee), so nothing was signed. Retry once; if it persists, do not retry and report it"
+    },
+    "REGISTER_API_UNEXPECTED_INSTRUCTION": {
+      "category": "api",
+      "recovery": "The onboarding API returned an instruction beyond the expected onboarding instructions, so nothing was signed. Do not retry; report it"
+    },
+    "MARKET_METADATA_HYDRATION_FAILED": {
+      "category": "api",
+      "recovery": "Vulcan could not load a market's price data, or the index price for a spot-collateral pricing market. Spot collateral is never valued at the mark price, so margin was not computed. Retry shortly; check `vulcan status` if it persists"
+    },
+    "SPOT_ORACLE_REFRESH_FAILED": {
+      "category": "api",
+      "recovery": "The trader holds spot collateral priced by its own oracle (or unknown to cached metadata), and Vulcan could not fetch live collateral prices. Margin is never computed from cached oracle prices. Retry shortly; check `vulcan status` if it persists"
+    },
+    "SPOT_COLLATERAL_ASSET_UNKNOWN": {
+      "category": "api",
+      "recovery": "The trader holds a spot collateral asset missing from Phoenix's live collateral registry, so it cannot be valued and margin was not computed. Retry once; if it persists, report it"
+    },
+    "SPOT_COLLATERAL_METADATA_INVALID": {
+      "category": "api",
+      "recovery": "Phoenix returned spot collateral metadata Vulcan cannot apply. Retry; spot collateral is unpriced until it succeeds"
+    },
+    "TX_SERIALIZE_FAILED": {
+      "category": "internal",
+      "recovery": "Vulcan could not encode the transaction. Report a bug"
     },
     "NOT_IMPLEMENTED": {
       "category": "validation",
@@ -67,6 +115,10 @@
     "MISSING_ARG": {
       "category": "validation",
       "recovery": "Provide the required argument. Check tool schema for required fields"
+    },
+    "INVALID_ARG": {
+      "category": "validation",
+      "recovery": "The argument is outside its allowed range; check the tool schema and pass an in-range value"
     },
     "EMPTY_NAME": {
       "category": "validation",
@@ -252,6 +304,10 @@
       "category": "tx_failed",
       "recovery": "Transaction rejected on-chain. Check wallet SOL balance, account state, and error logs"
     },
+    "TX_STATUS_UNKNOWN": {
+      "category": "tx_failed",
+      "recovery": "Transaction was submitted but its outcome could not be confirmed. Do not resend: look up the signature in the error message, then reconcile positions and open orders on-chain before retrying. Strategy runs pause on this error"
+    },
     "PASSWORD_READ_FAILED": {
       "category": "io",
       "recovery": "Cannot read password. Set VULCAN_WALLET_PASSWORD env var for non-interactive use"
@@ -339,6 +395,226 @@
     "UPDATE_RATE_LIMITED": {
       "category": "rate_limit",
       "recovery": "GitHub API rate limit exceeded (60 req/h unauthenticated). Wait an hour and retry, or rely on the 6-hour update cache."
+    },
+    "TX_SIGNATURE_MISSING": {
+      "category": "internal",
+      "recovery": "Signed transaction carried no signature; nothing was sent. Report a bug"
+    },
+    "INVALID_REDUCE_SIZE": {
+      "category": "validation",
+      "recovery": "Pass a positive, finite reduce size of at least 1 base lot"
+    },
+    "REDUCE_SIZE_EXCEEDS_POSITION": {
+      "category": "validation",
+      "recovery": "Reduce by at most the open position's base lots shown in the message, or use `vulcan position close` to close it fully"
+    },
+    "STRATEGY_TX_RECONCILE_REQUIRED": {
+      "category": "validation",
+      "recovery": "A paused strategy run has submitted transactions with unknown outcomes. Check each listed signature and the live position/orders on-chain; for TWAP and grid, resume with an explicit --from-step once reconciled; for TA, retry resume once the transaction is confirmed or has failed on-chain. A signature the RPC cannot find stays unresolved: it does not prove the transaction never landed"
+    },
+    "AMBIGUOUS_SIZE": {
+      "category": "validation",
+      "recovery": "Provide exactly one of size (base lots), tokens, or notional_usdc"
+    },
+    "INVALID_SIZE": {
+      "category": "validation",
+      "recovery": "Pass a positive size; base-lot sizes must be whole numbers"
+    },
+    "SIZE_TOO_SMALL": {
+      "category": "validation",
+      "recovery": "Sizes round down to whole base lots and the requested amount is below one lot. Increase tokens or notional_usdc, or pass size in base lots (see `vulcan market info` for base-lot decimals)"
+    },
+    "INVALID_PRICE": {
+      "category": "validation",
+      "recovery": "Pass a positive, finite price"
+    },
+    "INVALID_MARK_PRICE": {
+      "category": "api",
+      "recovery": "The market returned no usable mark price for the slippage bound. Retry after `vulcan market ticker`, or place a limit order instead"
+    },
+    "INVALID_COLLATERAL": {
+      "category": "validation",
+      "recovery": "Pass a positive USDC amount for --collateral"
+    },
+    "INVALID_SUBACCOUNT_INDEX": {
+      "category": "validation",
+      "recovery": "Isolated orders need a subaccount index of 1 or higher; subaccount 0 is the cross-margin account"
+    },
+    "NO_AVAILABLE_SUBACCOUNT": {
+      "category": "validation",
+      "recovery": "Every isolated subaccount slot is in use. Close an isolated position or sweep an empty subaccount back to cross margin, then retry"
+    },
+    "SUBACCOUNT_IN_USE": {
+      "category": "validation",
+      "recovery": "The requested isolated subaccount holds a position in another market. Omit the subaccount index to let Vulcan pick one, or choose a free index"
+    },
+    "SUBACCOUNT_REQUIRES_ISOLATED": {
+      "category": "validation",
+      "recovery": "An explicit subaccount index only applies to isolated orders. Add --isolated or drop the subaccount index"
+    },
+    "MISSING_CROSS_SUBACCOUNT": {
+      "category": "validation",
+      "recovery": "The trader has no cross-margin subaccount 0 to fund isolated collateral from. Register and deposit first: `vulcan account register --yes`, then `vulcan margin deposit`"
+    },
+    "INSUFFICIENT_PARENT_COLLATERAL": {
+      "category": "validation",
+      "recovery": "--collateral is a target for the isolated subaccount; only the shortfall is moved from cross margin, and cross margin does not hold that much. Deposit more USDC or lower --collateral"
+    },
+    "INVALID_MARKET_PUBKEY": {
+      "category": "validation",
+      "recovery": "The exchange returned an unparseable market account key. Retry; if it persists, report a bug"
+    },
+    "BUILD_MULTI_ORDER_FAILED": {
+      "category": "api",
+      "recovery": "The SDK could not build the multi-limit order. Check level prices and sizes, then retry"
+    },
+    "INVALID_GRID_SIZE": {
+      "category": "validation",
+      "recovery": "Grid level sizes must be positive and at least one base lot after rounding down"
+    },
+    "MAX_STEP_BELOW_LOT_SIZE": {
+      "category": "validation",
+      "recovery": "max_step_notional_usdc buys less than one base lot at the current mark. Raise it or lower the slice count"
+    },
+    "TPSL_SIZE_INVALID": {
+      "category": "validation",
+      "recovery": "TP/SL token sizes must be positive and at least one base lot after rounding down"
+    },
+    "STRATEGY_MARGIN_FEASIBILITY": {
+      "category": "validation",
+      "recovery": "Available margin (effective collateral, including discounted spot collateral, minus initial margin in use) cannot cover the plan's initial margin. Lower the planned notional or deposit more collateral"
+    },
+    "TRADER_VIEW_COMPUTE_FAILED": {
+      "category": "api",
+      "recovery": "Margin could not be computed from trader state. Retry; if it persists, check `vulcan market info` for the affected market and report a bug"
+    },
+    "INVALID_AMOUNT": {
+      "category": "validation",
+      "recovery": "Pass a positive, finite amount in token units of the asset"
+    },
+    "AMOUNT_PRECISION_EXCEEDED": {
+      "category": "validation",
+      "recovery": "Use no more decimal places than the asset supports (see `margin assets` decimals)"
+    },
+    "AMOUNT_OVERFLOW": {
+      "category": "validation",
+      "recovery": "Amount is too large to represent in native units; use a smaller amount"
+    },
+    "AMOUNT_TOO_SMALL": {
+      "category": "validation",
+      "recovery": "Amount rounds to zero native units; use a larger amount"
+    },
+    "UNKNOWN_COLLATERAL_ASSET": {
+      "category": "validation",
+      "recovery": "Run `vulcan margin assets` (vulcan_margin_assets) and pass a listed symbol"
+    },
+    "SPOT_ASSET_REQUIRED": {
+      "category": "validation",
+      "recovery": "This operation needs a spot collateral asset (not USDC); pass e.g. --asset SOL"
+    },
+    "COLLATERAL_ASSET_INACTIVE": {
+      "category": "validation",
+      "recovery": "The asset is not accepting deposits or swaps right now; check `margin assets` and use an active asset"
+    },
+    "SPOT_COLLATERAL_CAP_EXCEEDED": {
+      "category": "validation",
+      "recovery": "Deposit no more than the reported headroom; amounts above the cap would sit uncounted as excess"
+    },
+    "INSUFFICIENT_WALLET_BALANCE": {
+      "category": "validation",
+      "recovery": "Fund the wallet or lower the amount; native SOL deposits keep 0.01 SOL for fees"
+    },
+    "WALLET_BALANCE_FETCH_FAILED": {
+      "category": "network",
+      "recovery": "RPC failed while reading the wallet balance; retry"
+    },
+    "INSUFFICIENT_WITHDRAWABLE": {
+      "category": "validation",
+      "recovery": "Withdraw at most max_withdrawable from `vulcan margin status`/position state"
+    },
+    "NO_SPOT_BALANCE": {
+      "category": "validation",
+      "recovery": "The subaccount holds none of this asset; check `margin status`"
+    },
+    "QUEUED_WITHDRAW_USDC_ONLY": {
+      "category": "validation",
+      "recovery": "--queued applies to USDC only; withdraw spot assets without it"
+    },
+    "INSTANT_WITHDRAWALS_UNAVAILABLE": {
+      "category": "validation",
+      "recovery": "Instant USDC withdrawals are paused; retry with --queued (queued=true), then run `margin withdraw-complete` once processed"
+    },
+    "NOTHING_TO_COMPLETE": {
+      "category": "validation",
+      "recovery": "No processed queued withdrawal tokens in the wallet yet; wait for processing and retry"
+    },
+    "ATA_DERIVE_FAILED": {
+      "category": "internal",
+      "recovery": "Report a bug: failed to derive the associated token account"
+    },
+    "INVALID_CANONICAL_MINT": {
+      "category": "api",
+      "recovery": "Exchange metadata has an invalid canonical mint; retry later or report"
+    },
+    "SWAP_CROSS_MARGIN_ONLY": {
+      "category": "validation",
+      "recovery": "Swaps run on cross-margin (subaccount 0) only; transfer collateral there first"
+    },
+    "SWAP_SAME_ASSET": {
+      "category": "validation",
+      "recovery": "Pick different --from and --to assets"
+    },
+    "SWAP_BUILD_FAILED": {
+      "category": "api",
+      "recovery": "The swap route could not be built; retry, reduce size, or raise slippage within limits"
+    },
+    "SWAP_TX_INVALID": {
+      "category": "api",
+      "recovery": "The server-built swap transaction failed validation and was not signed; retry, and report if it persists"
+    },
+    "SWAP_LOOKUP_TABLE_FETCH_FAILED": {
+      "category": "network",
+      "recovery": "The swap transaction's address lookup tables could not be fetched, so it was not signed; check the RPC endpoint and retry"
+    },
+    "SWAP_TX_DECODE_FAILED": {
+      "category": "api",
+      "recovery": "The server-built swap transaction could not be decoded and was not signed; retry"
+    },
+    "SWAP_SLIPPAGE_EXCEEDED": {
+      "category": "validation",
+      "recovery": "The quote is worse than the slippage bound; retry later or raise --slippage-bps"
+    },
+    "SWAP_PREFLIGHT_REJECTED": {
+      "category": "validation",
+      "recovery": "Margin or the output asset cap would not accept this swap; reduce the amount or pick another output asset"
+    },
+    "SWAP_PREFLIGHT_FAILED": {
+      "category": "api",
+      "recovery": "Could not compute the swap margin preflight; retry"
+    },
+    "SWEEP_BLOCKED": {
+      "category": "validation",
+      "recovery": "Read the reason: close positions/orders first, or leave debt cover on (omit --no-cover-debt) with enough cross-margin USDC to cover the child quote debt"
+    },
+    "COLLATERAL_TOTALS_FAILED": {
+      "category": "api",
+      "recovery": "Collateral totals history request failed; retry"
+    },
+    "LIQUIDATION_HISTORY_FAILED": {
+      "category": "api",
+      "recovery": "Liquidation history request failed; retry"
+    },
+    "WS_URL_INVALID": {
+      "category": "config",
+      "recovery": "Check network.api_url in ~/.vulcan/config.toml"
+    },
+    "WS_STREAM_CLOSED": {
+      "category": "network",
+      "recovery": "The live stream closed; rerun the command with --watch"
+    },
+    "WS_RECONNECT_FAILED": {
+      "category": "network",
+      "recovery": "WebSocket reconnects kept failing; check connectivity and rerun"
     }
   }
 }

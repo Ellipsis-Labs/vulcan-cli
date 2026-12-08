@@ -90,7 +90,7 @@ To trade a specific USD amount via base lots:
 Example: $100 worth of SOL at $150/SOL, decimals=2:
 ```
 tokens = 100 / 150 = 0.6667
-base_lots = 0.6667 * 100 = 66.67 → round to 67
+base_lots = 0.6667 * 100 = 66.67 → round down to 66
 ```
 
 For market orders, `notional_usdc` performs this sizing internally and quotes at current mid; actual fill can differ by spread and impact.
@@ -101,6 +101,6 @@ For market orders, `notional_usdc` performs this sizing internally and quotes at
 
 2. **Using the wrong decimals** — Each market has different `base_lots_decimals`. SOL=2, BTC=4, ETH=3. Always fetch fresh from `vulcan_market_info`.
 
-3. **Not rounding** — Base lots must be whole numbers. Round to nearest integer after calculation.
+3. **Rounding up** — Base lots must be whole numbers. Round down so the order never exceeds the budget; Vulcan does the same for `tokens` and `notional_usdc` and rejects sizes below one lot with `SIZE_TOO_SMALL`.
 
 4. **Caching decimals across markets** — Different markets have different decimals. Fetch per-market.

@@ -66,7 +66,13 @@ pub struct LiveReadiness {
     pub password_source: PasswordSource,
     pub api_authenticated: bool,
     pub trader_registered: bool,
+    /// Quote (USDC) collateral only.
     pub collateral_usdc: Option<f64>,
+    /// Collateral backing margin: USDC plus discounted spot collateral (such
+    /// as native SOL) plus discounted uPnL and unsettled funding.
+    pub effective_collateral_usd: Option<f64>,
+    /// Effective collateral minus initial margin: room for new orders.
+    pub free_margin_usd: Option<f64>,
     pub available_to_withdraw_usdc: Option<f64>,
     pub open_positions: u32,
     pub open_orders: u32,
@@ -109,10 +115,16 @@ impl TableRenderable for LiveReadiness {
             }
         );
         if let Some(v) = self.collateral_usdc {
-            println!("  Collateral:    ${:.4}", v);
+            println!("  USDC collateral:      ${:.4}", v);
+        }
+        if let Some(v) = self.effective_collateral_usd {
+            println!("  Effective collateral: ${:.4}", v);
+        }
+        if let Some(v) = self.free_margin_usd {
+            println!("  Free margin:          ${:.4}", v);
         }
         if let Some(v) = self.available_to_withdraw_usdc {
-            println!("  Free margin:   ${:.4}", v);
+            println!("  Withdrawable USDC:    ${:.4}", v);
         }
         println!(
             "  Positions / orders: {} / {}",
@@ -285,36 +297,47 @@ pub async fn check_live_readiness(ctx: &AppContext) -> LiveReadiness {
     // tells the agent whether the higher rate budget is available.
     let api_authenticated = api_auth_active(ctx);
 
-    // Margin status — uses ctx.wallet_override automatically via resolve_authority_name.
+    // One trader-state bundle feeds margin status and the position and order
+    // counts. Uses ctx.wallet_override automatically via resolve_authority_name.
     let mut trader_registered = false;
     let mut collateral_usdc: Option<f64> = None;
+    let mut effective_collateral_usd: Option<f64> = None;
+    let mut free_margin_usd: Option<f64> = None;
     let mut available_to_withdraw_usdc: Option<f64> = None;
     let mut risk_state: Option<String> = None;
-    match crate::commands::margin::execute_status_inner(ctx).await {
-        Ok(margin) => {
-            trader_registered = true;
-            collateral_usdc = parse_money(&margin.collateral_balance);
-            available_to_withdraw_usdc = parse_money(&margin.available_to_withdraw);
-            risk_state = Some(margin.risk_state.clone());
-            if let Some(cap) = collateral_usdc {
-                if cap <= 0.0 {
-                    blockers.push(Blocker {
-                        code: "NO_COLLATERAL",
-                        message: "Trader account has zero collateral. Live orders will fail margin checks."
-                            .to_string(),
-                        remedy: "Deposit USDC: `vulcan margin deposit --amount <USDC>` (you can also fund the wallet first via `vulcan wallet balance` to confirm SOL/USDC on-chain).".to_string(),
-                    });
+    let mut open_positions = 0;
+    let mut open_orders = 0;
+    match fetch_preflight_bundle(ctx).await {
+        Ok(bundle) => {
+            match bundle
+                .views
+                .iter()
+                .find(|view| view.trader_subaccount_index == 0)
+            {
+                Some(cross) => {
+                    let margin = crate::commands::margin::project_margin_status(cross);
+                    trader_registered = true;
+                    collateral_usdc = parse_money(&margin.collateral_balance);
+                    effective_collateral_usd = parse_money(&margin.effective_collateral);
+                    free_margin_usd = effective_collateral_usd
+                        .zip(parse_money(&margin.initial_margin))
+                        .map(|(effective, initial)| effective - initial);
+                    available_to_withdraw_usdc = parse_money(&margin.available_to_withdraw);
+                    risk_state = Some(margin.risk_state.clone());
+                    blockers.extend(no_collateral_blocker(effective_collateral_usd));
                 }
+                None => blockers.push(trader_not_registered_blocker()),
             }
+            // Positions / orders — informational.
+            open_positions = crate::commands::position::project_positions(&bundle.views)
+                .positions
+                .len() as u32;
+            open_orders = crate::commands::trade::project_orders(&bundle, None)
+                .orders
+                .len() as u32;
         }
         Err(err) => match err.code.as_str() {
-            "NO_TRADER_ACCOUNT" => {
-                blockers.push(Blocker {
-                    code: "TRADER_NOT_REGISTERED",
-                    message: "Wallet is not registered as a Phoenix trader.".to_string(),
-                    remedy: "Run `vulcan account register --yes` (or add `--referral-code <CODE>` when applicable).".to_string(),
-                });
-            }
+            "NO_TRADER_ACCOUNT" => blockers.push(trader_not_registered_blocker()),
             _ => {
                 blockers.push(Blocker {
                     code: "MARGIN_STATUS_FETCH_FAILED",
@@ -328,17 +351,8 @@ pub async fn check_live_readiness(ctx: &AppContext) -> LiveReadiness {
         },
     }
 
-    // Positions / orders — informational.
-    let (open_positions, open_orders) = position_and_order_counts(ctx).await;
-
     let verdict = if blockers.is_empty() {
-        match (collateral_usdc, available_to_withdraw_usdc) {
-            (Some(_), Some(free)) if free < 1.0 => {
-                "Ready, but free margin is below $1 USDC — live orders will likely be size-limited."
-                    .to_string()
-            }
-            _ => "Ready for live strategy execution.".to_string(),
-        }
+        ready_verdict(free_margin_usd)
     } else {
         format!("Not ready: {} blocker(s).", blockers.len())
     };
@@ -350,6 +364,8 @@ pub async fn check_live_readiness(ctx: &AppContext) -> LiveReadiness {
         api_authenticated,
         trader_registered,
         collateral_usdc,
+        effective_collateral_usd,
+        free_margin_usd,
         available_to_withdraw_usdc,
         open_positions,
         open_orders,
@@ -456,16 +472,39 @@ fn api_auth_active(ctx: &AppContext) -> bool {
     ctx.api_auth_error.is_none()
 }
 
-async fn position_and_order_counts(ctx: &AppContext) -> (u32, u32) {
-    let positions = crate::commands::position::execute_list_inner(ctx)
-        .await
-        .map(|p| p.positions.len() as u32)
-        .unwrap_or(0);
-    let orders = crate::commands::trade::execute_orders_inner(ctx, None)
-        .await
-        .map(|o| o.orders.len() as u32)
-        .unwrap_or(0);
-    (positions, orders)
+async fn fetch_preflight_bundle(
+    ctx: &AppContext,
+) -> Result<crate::commands::trader_state::TraderStateBundle, VulcanError> {
+    let (_, authority) = crate::commands::trade::resolve_authority_name(ctx)?;
+    crate::commands::trader_state::fetch_trader_state_bundle(ctx, &authority, 0).await
+}
+
+fn trader_not_registered_blocker() -> Blocker {
+    Blocker {
+        code: "TRADER_NOT_REGISTERED",
+        message: "Wallet is not registered as a Phoenix trader.".to_string(),
+        remedy: "Run `vulcan account register --yes` (no referral code needed; add `--referral-code <CODE>` if you have one).".to_string(),
+    }
+}
+
+/// Gate on effective collateral, not USDC alone: a trader backed only by
+/// native SOL (or other spot collateral) can trade with zero USDC.
+fn no_collateral_blocker(effective_collateral_usd: Option<f64>) -> Option<Blocker> {
+    let effective = effective_collateral_usd?;
+    (effective <= 0.0).then(|| Blocker {
+        code: "NO_COLLATERAL",
+        message: "Trader account has no effective collateral (USDC plus discounted spot collateral such as SOL). Live orders will fail margin checks.".to_string(),
+        remedy: "Deposit collateral: `vulcan margin deposit --amount <USDC>` (confirm on-chain USDC/SOL first with `vulcan wallet balance`).".to_string(),
+    })
+}
+
+fn ready_verdict(free_margin_usd: Option<f64>) -> String {
+    match free_margin_usd {
+        Some(free) if free < 1.0 => {
+            "Ready, but free margin (effective collateral minus initial margin) is below $1 — live orders will likely be size-limited.".to_string()
+        }
+        _ => "Ready for live strategy execution.".to_string(),
+    }
 }
 
 fn parse_money(value: &str) -> Option<f64> {
@@ -474,4 +513,37 @@ fn parse_money(value: &str) -> Option<f64> {
         .filter(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'))
         .collect();
     cleaned.parse::<f64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sol_backed_trader_with_zero_usdc_is_not_blocked() {
+        // 0 USDC, but discounted SOL collateral gives $40 of effective collateral.
+        assert!(no_collateral_blocker(Some(40.0)).is_none());
+    }
+
+    #[test]
+    fn zero_effective_collateral_is_blocked() {
+        let blocker = no_collateral_blocker(Some(0.0)).expect("zero effective collateral blocks");
+        assert_eq!(blocker.code, "NO_COLLATERAL");
+        assert!(no_collateral_blocker(Some(-5.0)).is_some());
+    }
+
+    #[test]
+    fn unknown_collateral_does_not_add_a_collateral_blocker() {
+        assert!(no_collateral_blocker(None).is_none());
+    }
+
+    #[test]
+    fn verdict_uses_free_margin_not_withdrawable_usdc() {
+        // A SOL-only trader has $0 withdrawable USDC but can still have free margin.
+        assert_eq!(
+            ready_verdict(Some(25.0)),
+            "Ready for live strategy execution."
+        );
+        assert!(ready_verdict(Some(0.5)).contains("free margin"));
+    }
 }

@@ -40,6 +40,25 @@ pub enum HistoryCommand {
         cursor: Option<String>,
     },
 
+    /// Lifetime deposit/withdrawal totals per collateral asset
+    CollateralTotals,
+
+    /// Liquidation history
+    Liquidations {
+        /// Filter by market symbol
+        #[arg(long)]
+        symbol: Option<String>,
+        /// Filter by subaccount index
+        #[arg(long)]
+        subaccount: Option<u8>,
+        /// Max results to return (max 100)
+        #[arg(long, default_value = "20")]
+        limit: i64,
+        /// Pagination cursor
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+
     /// Funding payment history
     Funding {
         /// Filter by market symbol

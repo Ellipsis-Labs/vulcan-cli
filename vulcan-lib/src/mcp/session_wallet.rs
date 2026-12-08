@@ -2,7 +2,7 @@
 
 use crate::error::VulcanError;
 use crate::wallet::{ResolvedSigner, Wallet, WalletFile};
-use solana_keychain::SolanaSigner;
+use solana_keychain::Signer as KeychainSigner;
 use solana_pubkey::Pubkey;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 /// Holds an unlocked signer for the duration of an MCP session.
 pub struct SessionWallet {
-    signer: Arc<dyn SolanaSigner>,
+    signer: Arc<KeychainSigner>,
     /// Raw key bytes captured for local encrypted wallets; zeroized on drop.
     _key_guard: Option<Zeroizing<Vec<u8>>>,
     pub wallet_name: String,

@@ -9,6 +9,7 @@ use crate::wallet::{ResolvedSigner, Wallet};
 use chrono::Utc;
 use phoenix_rise::api::{PhoenixHttpAuthConfig, PhoenixHttpClientBuilder};
 use serde::Serialize;
+use solana_keychain::SolanaSigner;
 use std::io::{self, BufRead, Write};
 
 #[derive(Debug, Clone, Serialize)]

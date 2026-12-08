@@ -34,13 +34,15 @@ vulcan_position_show → { symbol: "SOL" }
 
 Returns detailed info: PnL, margin, liquidation price, TP/SL prices, subaccount info.
 
+When the subaccount holds spot collateral, the liquidation price comes from the on-chain Hawkeye view, which prices the collateral, and `liquidation_price_source` is `hawkeye` (the local estimate is kept in `local_liquidation_price`). Otherwise, or if Hawkeye is unreachable (`hawkeye_error`), it is the local estimate and the source is `local`.
+
 ## Close Entire Position
 
 ```
 vulcan_position_close → { symbol: "SOL", acknowledged: true }
 ```
 
-Closes via market order on the opposite side. Verify with:
+Closes via market order on the opposite side. Closing an isolated position also sweeps the child's USDC and spot collateral back to cross margin (`swept_subaccount`, `spot_assets_swept`); a negative child USDC balance is covered from cross margin first. If the sweep cannot run, `sweep_skipped_reason` says why — the close itself still happened; follow up with `vulcan_margin_transfer_child_to_parent`. Verify with:
 
 ```
 vulcan_position_list → {}    # confirm position is gone
@@ -52,7 +54,7 @@ vulcan_position_list → {}    # confirm position is gone
 vulcan_position_close_all → { acknowledged: true }
 ```
 
-Closes every open position across all markets and subaccounts (one market order per position). Pair with `vulcan_trade_cancel → { scope: "all-markets", acknowledged: true }` first if you also want to wipe resting orders. Verify with `vulcan_position_list → {}`.
+Closes every open position across all markets and subaccounts (one market order per position). One failure does not stop the rest: the result lists `closed` positions and a `failed` list with each market's error code and `retryable` flag. Report both, and re-check every failed market. Closes and reduces are bounded at `trading.default_slippage_bps` from mark; if no price was available the result carries `slippage_warning`. Pair with `vulcan_trade_cancel → { scope: "all-markets", acknowledged: true }` first if you also want to wipe resting orders. Verify with `vulcan_position_list → {}`.
 
 ## Reduce Position
 

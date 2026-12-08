@@ -3,20 +3,23 @@
 use crate::cli::strategy::{
     StrategyMarginModeArg, StrategyModeArg, StrategySideArg, TwapStartArgs,
 };
-use crate::commands::{margin, market, paper, position};
+use crate::commands::{market, paper, sizing};
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::strategy::execution::{
     base_lots_to_tokens, dry_run_market, execute_live_market_base_lots, execute_paper_market,
+    market_snapshot,
 };
 use crate::strategy::log::{
     clear_control_request, default_strategy_runs_dir, read_control_request, write_run_ledger,
-    write_run_report,
+    write_run_report, StrategyRunLock,
 };
 use crate::strategy::reconcile::{reconcile_fill_by_tx, ReconcileOutcome};
 use crate::strategy::runner::{
-    emit_strategy_tick, mark_step_ready, recompute_ledger_totals, record_strategy_event,
-    update_ledger_step,
+    apply_unknown_tx_resolution, emit_strategy_tick, mark_step_ready, recompute_ledger_totals,
+    reconcile_required_error, record_strategy_event, record_unknown_tx_outcome,
+    resolve_unknown_tx_outcomes, update_ledger_step, UnknownTxResolution,
+    CONFIRM_EACH_PAUSE_REASON,
 };
 use crate::strategy::safety::{
     validate_live_margin_feasibility, StrategyMarginFeasibility, StrategySafetyPolicy,
@@ -29,6 +32,7 @@ use crate::strategy::types::{
     StrategySliceStatus, StrategyTick, StrategyWalletContext,
 };
 use chrono::Utc;
+use phoenix_rise::math::MarketCalculator;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -102,7 +106,7 @@ pub struct TwapDetachedRunResult {
 
 pub async fn run_twap(ctx: &AppContext, args: TwapStartArgs) -> Result<TwapRunResult, VulcanError> {
     let (config, no_sleep) = build_twap_config(ctx, args).await?;
-    run_twap_config(ctx, config, no_sleep, None, None, Vec::new()).await
+    run_twap_config(ctx, config, no_sleep, None, None, Vec::new(), None).await
 }
 
 pub async fn run_twap_detached(
@@ -118,7 +122,7 @@ pub async fn run_twap_detached(
     );
     tokio::spawn(async move {
         if let Err(err) =
-            run_twap_config(ctx.as_ref(), config, no_sleep, None, None, Vec::new()).await
+            run_twap_config(ctx.as_ref(), config, no_sleep, None, None, Vec::new(), None).await
         {
             eprintln!("[strategy:{task_run_id}] detached TWAP failed: {err}");
             record_strategy_event(
@@ -238,7 +242,7 @@ async fn build_twap_config(
     };
     let ticker = market::execute_ticker_inner(ctx, &symbol).await?;
     let estimated_base_lots = planned_total_base_lots(ctx, &config, ticker.mark_price).await?;
-    let estimated_tokens = base_lots_to_tokens(ctx, &symbol, estimated_base_lots as f64).await?;
+    let estimated_tokens = base_lots_to_tokens(ctx, &symbol, estimated_base_lots).await?;
     let estimated_notional = estimated_tokens * ticker.mark_price;
     config.estimated_base_lots = Some(estimated_base_lots);
     config.estimated_executable_tokens = Some(estimated_tokens);
@@ -272,9 +276,12 @@ pub async fn resume_twap(
     no_sleep: bool,
 ) -> Result<TwapRunResult, VulcanError> {
     let runs_dir = default_strategy_runs_dir(&ctx.vulcan_dir);
+    // Lock before reading, so the ledger below is authoritative: no other
+    // runner can record a submission between this read and the next send.
+    // A rejected resume also leaves any pending stop/pause untouched.
+    let run_lock = StrategyRunLock::acquire(&runs_dir, run_id)?;
     let report = crate::strategy::log::load_run_report(&runs_dir, run_id)?;
     let mut ledger = crate::strategy::log::load_run_ledger(&runs_dir, run_id)?;
-    clear_control_request(&runs_dir, run_id)?;
     if ledger.strategy != "twap" {
         return Err(VulcanError::validation(
             "UNSUPPORTED_STRATEGY_RESUME",
@@ -315,17 +322,130 @@ pub async fn resume_twap(
             format!("failed to parse TWAP config from report: {}", e),
         )
     })?;
+    reconcile_unknown_twap_outcomes(ctx, &mut ledger, from_step.is_some()).await?;
+    clear_control_request(&runs_dir, run_id)?;
     normalize_submitted_paused_live_slices(&mut ledger);
     let ticks = crate::strategy::log::read_run_ticks(&runs_dir, run_id).unwrap_or_default();
-    let start_step = from_step
-        .or_else(|| crate::strategy::runner::next_incomplete_step(&ledger))
-        .ok_or_else(|| {
-            VulcanError::validation(
-                "STRATEGY_ALREADY_COMPLETE",
-                "no incomplete steps remain in this strategy run",
-            )
-        })?;
-    run_twap_config(ctx, config, no_sleep, Some(start_step), Some(ledger), ticks).await
+    continue_twap_resume(ctx, config, ledger, ticks, from_step, no_sleep, run_lock).await
+}
+
+/// Run a reconciled ledger from its next step. When every step is already
+/// settled (e.g. the final slice's unknown tx just resolved), the resolved
+/// ledger and final report are still persisted so the run does not stay
+/// paused on disk.
+async fn continue_twap_resume(
+    ctx: &AppContext,
+    config: TwapRunConfig,
+    ledger: StrategyRunLedger,
+    ticks: Vec<StrategyTick>,
+    from_step: Option<u32>,
+    no_sleep: bool,
+    run_lock: StrategyRunLock,
+) -> Result<TwapRunResult, VulcanError> {
+    let start_step =
+        match from_step.or_else(|| crate::strategy::runner::next_incomplete_step(&ledger)) {
+            Some(step) => step,
+            None if matches!(ledger.status.as_str(), "completed" | "stopped") => {
+                return Err(VulcanError::validation(
+                    "STRATEGY_ALREADY_COMPLETE",
+                    "no incomplete steps remain in this strategy run",
+                ));
+            }
+            // Past the last slice: the run loop sends nothing and only
+            // finalizes the ledger and report.
+            None => config.slices.saturating_add(1),
+        };
+    run_twap_config(
+        ctx,
+        config,
+        no_sleep,
+        Some(start_step),
+        Some(ledger),
+        ticks,
+        Some(run_lock),
+    )
+    .await
+}
+
+/// Resolve slices whose transaction outcome was unknown before resuming.
+/// A confirmed slice is booked as submitted and its fill comes from trade
+/// history when available; a slice whose tx failed on-chain becomes ready to
+/// send again. A signature the RPC cannot find stays unresolved, because a
+/// lagging or non-archival node can omit a landed transaction. An explicit
+/// `--from-step` is the caller's statement that they reconciled on-chain, so
+/// the records are dropped.
+async fn reconcile_unknown_twap_outcomes(
+    ctx: &AppContext,
+    ledger: &mut StrategyRunLedger,
+    explicit_from_step: bool,
+) -> Result<(), VulcanError> {
+    if ledger.unknown_tx_outcomes.is_empty() {
+        return Ok(());
+    }
+    if explicit_from_step {
+        ledger.unknown_tx_outcomes.clear();
+        return Ok(());
+    }
+    let mut pending = Vec::new();
+    for (outcome, resolution) in resolve_unknown_tx_outcomes(ctx, ledger).await {
+        match &resolution {
+            UnknownTxResolution::StillUnknown(why) => pending.push((outcome, why.clone())),
+            _ => {
+                apply_unknown_tx_resolution(
+                    ledger,
+                    &outcome,
+                    &resolution,
+                    StrategySliceStatus::Submitted,
+                    StrategySliceStatus::Ready,
+                );
+                if resolution == UnknownTxResolution::Landed {
+                    reconcile_landed_slice_fill(ctx, ledger, &outcome.tx_signature).await;
+                }
+            }
+        }
+    }
+    recompute_ledger_totals(ledger);
+    if pending.is_empty() {
+        return Ok(());
+    }
+    Err(reconcile_required_error(
+        &ledger.run_id,
+        &pending,
+        "Check each signature on-chain, then resume with --from-step <N+1> if it landed or --from-step <N> to resend it.",
+    ))
+}
+
+/// Book the actual fill of a confirmed slice from trade history. Leaves the
+/// slice `submitted` with no fill when history has not indexed it yet, rather
+/// than assuming the planned size filled.
+async fn reconcile_landed_slice_fill(
+    ctx: &AppContext,
+    ledger: &mut StrategyRunLedger,
+    tx_signature: &str,
+) {
+    let Some(index) = ledger
+        .slices
+        .iter()
+        .find(|slice| slice.tx_signature.as_deref() == Some(tx_signature))
+        .map(|slice| slice.index)
+    else {
+        return;
+    };
+    let fallback = StrategyExecution {
+        action: format!("live_{}", ledger.side.as_str()),
+        tx_signature: Some(tx_signature.to_string()),
+        ..Default::default()
+    };
+    if let Ok(ReconcileOutcome::Matched(mut execution)) =
+        reconcile_fill_by_tx(ctx, &ledger.symbol, tx_signature, &fallback).await
+    {
+        if execution.fill_tokens.is_some() && execution.fill_notional_usdc.is_some() {
+            execution.note = Some(format!(
+                "tx {tx_signature} confirmed on-chain at resume; fill reconciled from history"
+            ));
+            update_ledger_step(ledger, index, StrategySliceStatus::Filled, &execution);
+        }
+    }
 }
 
 async fn run_twap_config(
@@ -335,6 +455,7 @@ async fn run_twap_config(
     start_step: Option<u32>,
     existing_ledger: Option<StrategyRunLedger>,
     mut ticks: Vec<StrategyTick>,
+    run_lock: Option<StrategyRunLock>,
 ) -> Result<TwapRunResult, VulcanError> {
     let mode = config.mode;
     let side = config.side;
@@ -347,6 +468,10 @@ async fn run_twap_config(
         .unwrap_or_else(|| Utc::now().to_rfc3339());
     let started = Instant::now();
     let runs_dir = default_strategy_runs_dir(&ctx.vulcan_dir);
+    let run_lock = match run_lock {
+        Some(lock) => lock,
+        None => StrategyRunLock::acquire(&runs_dir, &run_id)?,
+    };
     let mut ledger = existing_ledger.unwrap_or_else(|| build_ledger(&config, &started_at));
     if start_step.is_none() {
         let initial_market = market_snapshot(ctx, &symbol).await?;
@@ -372,6 +497,7 @@ async fn run_twap_config(
             paused = ledger.status == "paused";
             break;
         }
+        run_lock.touch();
         mark_step_ready(&mut ledger, tick_number);
         write_run_ledger(&runs_dir, &ledger)?;
 
@@ -400,14 +526,20 @@ async fn run_twap_config(
             }
         } {
             Ok(outcome) => outcome,
-            Err(err) => SliceOutcome::paused(
-                StrategyExecution {
-                    action: "error".to_string(),
-                    note: Some(format!("{}: {}", err.code, err.message)),
-                    ..Default::default()
-                },
-                format!("{}: {}", err.code, err.message),
-            ),
+            Err(err) => {
+                // An unknown-outcome tx is recorded so resume reconciles it
+                // instead of resending the slice blindly.
+                record_unknown_tx_outcome(&mut ledger, &err, Some(tick_number));
+                SliceOutcome::paused(
+                    StrategyExecution {
+                        action: "error".to_string(),
+                        tx_signature: err.tx_signature.clone(),
+                        note: Some(format!("{}: {}", err.code, err.message)),
+                        ..Default::default()
+                    },
+                    format!("{}: {}", err.code, err.message),
+                )
+            }
         };
         let execution = outcome.execution;
         if let (Some(tokens), Some(notional)) =
@@ -428,6 +560,10 @@ async fn run_twap_config(
             paused = true;
             ledger.status = "paused".to_string();
             ledger.pause_reason = Some(reason);
+        } else if confirm_each_pauses_after(mode, tick_number, args_slices) {
+            paused = true;
+            ledger.status = "paused".to_string();
+            ledger.pause_reason = Some(CONFIRM_EACH_PAUSE_REASON.to_string());
         }
         recompute_ledger_totals(&mut ledger);
         write_run_ledger(&runs_dir, &ledger)?;
@@ -557,6 +693,12 @@ async fn run_twap_config(
     write_run_report(&runs_dir, &report)?;
     record_strategy_event(ctx, "strategy.twap.complete", &report, None);
     Ok(TwapRunResult { report })
+}
+
+/// `confirm_each` stops after every executed slice that has a successor, so
+/// each next slice needs an explicit resume.
+fn confirm_each_pauses_after(mode: StrategyMode, tick_number: u32, slices_total: u32) -> bool {
+    mode == StrategyMode::ConfirmEach && tick_number < slices_total
 }
 
 fn strategy_wallet_context(ctx: &AppContext) -> Option<StrategyWalletContext> {
@@ -743,22 +885,38 @@ async fn planned_total_base_lots(
     config: &TwapRunConfig,
     mark_price: f64,
 ) -> Result<u64, VulcanError> {
-    let decimals = base_lots_decimals(ctx, &config.symbol).await?;
-    let scale = 10f64.powi(decimals as i32);
-    let lots = if let Some(tokens) = config.total_tokens {
-        (tokens * scale).round()
-    } else if let Some(notional) = config.total_notional_usdc {
-        ((notional / mark_price) * scale).round()
-    } else {
-        0.0
+    let metadata = ctx.metadata().await?;
+    let calc = sizing::market_calculator(metadata, &config.symbol)?;
+    planned_total_lots(
+        calc,
+        config.total_tokens,
+        config.total_notional_usdc,
+        mark_price,
+    )
+}
+
+/// TWAP target in whole base lots, rounded down so the run never trades more
+/// than the requested tokens or notional.
+fn planned_total_lots(
+    calc: &MarketCalculator,
+    total_tokens: Option<f64>,
+    total_notional_usdc: Option<f64>,
+    mark_price: f64,
+) -> Result<u64, VulcanError> {
+    let lots = match (total_tokens, total_notional_usdc) {
+        (Some(tokens), _) => sizing::tokens_to_base_lots(calc, tokens),
+        (None, Some(notional)) => sizing::notional_to_base_lots(calc, notional, mark_price),
+        (None, None) => Err(VulcanError::validation("SIZE_TOO_SMALL", "no TWAP target")),
     };
-    if lots < 1.0 {
-        return Err(VulcanError::validation(
+    lots.map_err(|e| {
+        VulcanError::validation(
             "SIZE_TOO_SMALL",
-            "TWAP target resolves to less than one base lot",
-        ));
-    }
-    Ok(lots as u64)
+            format!(
+                "TWAP target resolves to less than one base lot: {}",
+                e.message
+            ),
+        )
+    })
 }
 
 async fn step_cap_base_lots(
@@ -769,22 +927,35 @@ async fn step_cap_base_lots(
     if !matches!(config.mode, StrategyMode::AutoExecute) {
         return Ok(None);
     }
-    let decimals = base_lots_decimals(ctx, &config.symbol).await?;
-    let scale = 10f64.powi(decimals as i32);
-    let lot_notional = mark_price / scale;
-    let lots = (config.safety_policy.max_step_notional_usdc / lot_notional).floor() as u64;
-    if lots == 0 {
-        return Err(VulcanError::validation(
+    let metadata = ctx.metadata().await?;
+    let calc = sizing::market_calculator(metadata, &config.symbol)?;
+    step_cap_lots(
+        calc,
+        &config.symbol,
+        config.safety_policy.max_step_notional_usdc,
+        mark_price,
+    )
+    .map(Some)
+}
+
+/// Most whole base lots one step may trade under `max_step_notional_usdc`.
+fn step_cap_lots(
+    calc: &MarketCalculator,
+    symbol: &str,
+    max_step_notional_usdc: f64,
+    mark_price: f64,
+) -> Result<u64, VulcanError> {
+    sizing::notional_to_base_lots(calc, max_step_notional_usdc, mark_price).map_err(|_| {
+        VulcanError::validation(
             "MAX_STEP_BELOW_LOT_SIZE",
             format!(
                 "max_step_notional_usdc {:.4} is below one base lot for {} at current mark ({:.4} USDC)",
-                config.safety_policy.max_step_notional_usdc,
-                config.symbol,
-                lot_notional
+                max_step_notional_usdc,
+                symbol,
+                sizing::base_lots_to_tokens(calc, 1) * mark_price
             ),
-        ));
-    }
-    Ok(Some(lots))
+        )
+    })
 }
 
 async fn sizing_from_lots(
@@ -793,7 +964,7 @@ async fn sizing_from_lots(
     lots: u64,
     mark_price: f64,
 ) -> Result<TwapStepSizing, VulcanError> {
-    let tokens = base_lots_to_tokens(ctx, &config.symbol, lots as f64).await?;
+    let tokens = base_lots_to_tokens(ctx, &config.symbol, lots).await?;
     let notional = tokens * mark_price;
     let planned_notional_usdc = config
         .total_notional_usdc
@@ -819,14 +990,6 @@ async fn sizing_from_lots(
         executable_base_lots: Some(lots),
         rounding_note,
     })
-}
-
-async fn base_lots_decimals(ctx: &AppContext, symbol: &str) -> Result<i8, VulcanError> {
-    let metadata = ctx.metadata().await?;
-    let market = metadata.get_market(symbol).ok_or_else(|| {
-        VulcanError::validation("UNKNOWN_MARKET", format!("Unknown market: {}", symbol))
-    })?;
-    Ok(market.base_lots_decimals)
 }
 
 fn apply_step_sizing(ledger: &mut StrategyRunLedger, tick_number: u32, sizing: &TwapStepSizing) {
@@ -1084,22 +1247,11 @@ fn build_ledger(config: &TwapRunConfig, started_at: &str) -> StrategyRunLedger {
         slices,
         last_updated_at: started_at.to_string(),
         pause_reason: None,
+        unknown_tx_outcomes: Vec::new(),
         safety_policy: Some(
             serde_json::to_value(&config.safety_policy).unwrap_or(serde_json::Value::Null),
         ),
     }
-}
-
-async fn market_snapshot(
-    ctx: &AppContext,
-    symbol: &str,
-) -> Result<StrategyMarketSnapshot, VulcanError> {
-    let ticker = market::execute_ticker_inner(ctx, symbol).await?;
-    Ok(StrategyMarketSnapshot {
-        mark_price: ticker.mark_price,
-        mid_price: ticker.mid_price,
-        funding_rate: ticker.funding_rate,
-    })
 }
 
 fn planned_action(config: &TwapRunConfig, sizing: &TwapStepSizing) -> StrategyPlannedAction {
@@ -1343,95 +1495,38 @@ async fn live_position_snapshot(
     symbol: &str,
     fallback_mark: f64,
 ) -> Result<(StrategyPositionSnapshot, StrategyAccountHealth), VulcanError> {
-    let margin = margin::execute_status_inner(ctx).await?;
-    let positions = position::execute_list_inner(ctx).await?;
-    let equity = parse_f64(&margin.effective_collateral);
-    let symbol_upper = symbol.to_ascii_uppercase();
-    let position = positions
-        .positions
-        .iter()
-        .find(|position| {
-            position
-                .symbol
-                .split_whitespace()
-                .next()
-                .unwrap_or(position.symbol.as_str())
-                .eq_ignore_ascii_case(&symbol_upper)
-        })
-        .map(|position| {
-            let size_tokens = parse_f64(&position.size).unwrap_or(0.0).abs();
-            let mark_price = parse_f64(&position.mark_price).or(Some(fallback_mark));
-            let mark_resolved = mark_price.unwrap_or(fallback_mark);
-            let notional_usdc = size_tokens * mark_resolved;
-            let exposure_ratio = if let Some(equity) = equity {
-                if equity.abs() < f64::EPSILON {
-                    0.0
-                } else {
-                    notional_usdc / equity
-                }
-            } else {
-                0.0
-            };
-            let entry_price = parse_f64(&position.entry_price);
-            let liquidation_price = parse_f64(&position.liquidation_price);
-            let distance_to_liq_bps = liquidation_price.and_then(|liq| {
-                if mark_resolved.abs() < f64::EPSILON || liq.abs() < f64::EPSILON {
-                    return None;
-                }
-                let is_long = position.side.eq_ignore_ascii_case("long")
-                    || position.side.eq_ignore_ascii_case("buy");
-                // Long: safer when mark > liq. Short: safer when mark < liq.
-                let signed = if is_long {
-                    (mark_resolved - liq) / mark_resolved
-                } else {
-                    (liq - mark_resolved) / mark_resolved
-                };
-                Some(signed * 10_000.0)
-            });
-            let unrealized_pnl_pct = parse_f64(
-                &position
-                    .unrealized_pnl_pct
-                    .trim_end_matches('%')
-                    .replace(',', ""),
-            );
-            StrategyPositionSnapshot {
-                side: Some(position.side.clone()),
-                size_tokens,
-                size_lots: None,
-                mark_price,
-                notional_usdc,
-                unrealized_pnl: parse_f64(&position.unrealized_pnl).unwrap_or(0.0),
-                exposure_ratio,
-                entry_price,
-                liquidation_price,
-                distance_to_liq_bps,
-                unrealized_pnl_pct,
-                initial_margin_usdc: parse_f64(&position.initial_margin),
-                maintenance_margin_usdc: parse_f64(&position.maintenance_margin),
-                leverage: Some(exposure_ratio),
-            }
-        })
-        .unwrap_or_default();
-    let health = StrategyAccountHealth {
-        equity,
-        collateral: Some(margin.collateral_balance),
-        available_balance: Some(margin.available_to_withdraw),
-        risk_state: Some(margin.risk_state),
-    };
-    Ok((position, health))
-}
-
-fn parse_f64(value: &str) -> Option<f64> {
-    let cleaned: String = value
-        .chars()
-        .filter(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'))
-        .collect();
-    cleaned.parse::<f64>().ok()
+    crate::strategy::execution::live_account_snapshot(ctx, symbol, fallback_mark).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sol_calc() -> MarketCalculator {
+        MarketCalculator::new(3, phoenix_rise::math::QuoteLotsPerBaseLotPerTick::new(1))
+    }
+
+    #[test]
+    fn twap_target_rounds_down_never_above_budget() {
+        // $1.999 at $100 is 19.99 lots; the old `.round()` planned 20 lots ($2.00).
+        assert_eq!(
+            planned_total_lots(&sol_calc(), None, Some(1.999), 100.0).unwrap(),
+            19
+        );
+        assert_eq!(
+            planned_total_lots(&sol_calc(), Some(0.0019), None, 100.0).unwrap(),
+            1
+        );
+        let err = planned_total_lots(&sol_calc(), Some(0.0004), None, 100.0).unwrap_err();
+        assert_eq!(err.code, "SIZE_TOO_SMALL");
+    }
+
+    #[test]
+    fn twap_step_cap_floors_and_rejects_sub_lot_cap() {
+        assert_eq!(step_cap_lots(&sol_calc(), "SOL", 1.999, 100.0).unwrap(), 19);
+        let err = step_cap_lots(&sol_calc(), "SOL", 0.05, 100.0).unwrap_err();
+        assert_eq!(err.code, "MAX_STEP_BELOW_LOT_SIZE");
+    }
 
     #[test]
     fn dry_run_execution_sizes_notional_slice() {
@@ -1609,5 +1704,183 @@ mod tests {
             crate::strategy::runner::next_incomplete_step(&ledger),
             Some(2)
         );
+    }
+
+    fn test_config(run_id: &str, mode: StrategyMode, slices: u32) -> TwapRunConfig {
+        TwapRunConfig {
+            run_id: run_id.to_string(),
+            run_label: None,
+            wallet: None,
+            symbol: "SOL".to_string(),
+            side: StrategySide::Buy,
+            mode,
+            margin_mode: StrategyMarginMode::Cross,
+            isolated_collateral: None,
+            total_notional_usdc: Some(100.0),
+            total_tokens: None,
+            estimated_executable_notional_usdc: None,
+            estimated_executable_tokens: None,
+            estimated_base_lots: None,
+            estimated_rounding_delta_usdc: None,
+            margin_feasibility: None,
+            slices,
+            interval_seconds: 60,
+            safety_policy: StrategySafetyPolicy::default(),
+        }
+    }
+
+    /// Persist a resumable paper TWAP run under `ctx.vulcan_dir`.
+    fn write_resumable_run(ctx: &AppContext, config: &TwapRunConfig) -> std::path::PathBuf {
+        let runs_dir = default_strategy_runs_dir(&ctx.vulcan_dir);
+        let mut ledger = build_ledger(config, "2026-05-09T00:00:00Z");
+        ledger.status = "paused".to_string();
+        write_run_ledger(&runs_dir, &ledger).unwrap();
+        let report = StrategyRunReport {
+            run_id: config.run_id.clone(),
+            summary: StrategyRunSummary {
+                run_id: config.run_id.clone(),
+                strategy: "twap".to_string(),
+                mode: config.mode,
+                symbol: config.symbol.clone(),
+                side: config.side,
+                started_at: ledger.started_at.clone(),
+                completed_at: None,
+                status: "paused".to_string(),
+                slices_completed: 0,
+                slices_total: config.slices,
+                cumulative_notional_usdc: 0.0,
+                cumulative_tokens: 0.0,
+                vwap: None,
+            },
+            config: serde_json::to_value(config).unwrap(),
+            ticks: Vec::new(),
+            log_path: String::new(),
+            ledger: Some(ledger),
+            notes: Vec::new(),
+        };
+        write_run_report(&runs_dir, &report).unwrap();
+        runs_dir
+    }
+
+    #[tokio::test]
+    async fn resume_is_rejected_while_runner_lock_is_held_and_keeps_stop_request() {
+        // Resume used to clear the control file before checking for a live
+        // runner, silently discarding a pending stop.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::for_tests(dir.path().to_path_buf());
+        let config = test_config("twap-locked", StrategyMode::Paper, 3);
+        let runs_dir = write_resumable_run(&ctx, &config);
+        let _live_runner = StrategyRunLock::acquire(&runs_dir, &config.run_id).unwrap();
+        crate::strategy::log::write_control_request(
+            &runs_dir,
+            &config.run_id,
+            &StrategyControlRequest {
+                action: StrategyControlAction::Stop,
+                requested_at: "2026-05-09T00:00:00Z".to_string(),
+                reason: None,
+            },
+        )
+        .unwrap();
+
+        let err = resume_twap(&ctx, &config.run_id, None, true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code, "STRATEGY_RUN_LOCKED");
+        let pending = read_control_request(&runs_dir, &config.run_id).unwrap();
+        assert_eq!(
+            pending.map(|request| request.action),
+            Some(StrategyControlAction::Stop)
+        );
+    }
+
+    #[test]
+    fn confirm_each_pauses_after_every_slice_but_the_last() {
+        assert!(confirm_each_pauses_after(StrategyMode::ConfirmEach, 1, 3));
+        assert!(confirm_each_pauses_after(StrategyMode::ConfirmEach, 2, 3));
+        assert!(!confirm_each_pauses_after(StrategyMode::ConfirmEach, 3, 3));
+        assert!(!confirm_each_pauses_after(StrategyMode::AutoExecute, 1, 3));
+        assert!(!confirm_each_pauses_after(StrategyMode::Paper, 1, 3));
+    }
+
+    #[tokio::test]
+    async fn resolved_final_slice_persists_completed_ledger_and_report() {
+        // Resolving the last slice's unknown tx used to return
+        // STRATEGY_ALREADY_COMPLETE without writing anything, leaving the run
+        // paused on disk forever.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::for_tests(dir.path().to_path_buf());
+        let config = test_config("twap-final", StrategyMode::Paper, 2);
+        let runs_dir = write_resumable_run(&ctx, &config);
+        let mut ledger = crate::strategy::log::load_run_ledger(&runs_dir, &config.run_id).unwrap();
+        for slice in &mut ledger.slices {
+            slice.status = StrategySliceStatus::Filled;
+            slice.tx_signature = Some(format!("sig-{}", slice.index));
+        }
+        // The final slice's tx confirmed, but its fill is not in history yet.
+        ledger.slices[1].status = StrategySliceStatus::Submitted;
+        recompute_ledger_totals(&mut ledger);
+        assert_eq!(ledger.status, "paused");
+        let run_lock = StrategyRunLock::acquire(&runs_dir, &config.run_id).unwrap();
+
+        let result = continue_twap_resume(
+            &ctx,
+            config.clone(),
+            ledger,
+            Vec::new(),
+            None,
+            true,
+            run_lock,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.report.summary.status, "completed");
+        let stored = crate::strategy::log::load_run_ledger(&runs_dir, &config.run_id).unwrap();
+        assert_eq!(stored.status, "completed");
+        assert!(stored.completed_at.is_some());
+        assert_eq!(stored.slices[1].status, StrategySliceStatus::Submitted);
+        let report = crate::strategy::log::load_run_report(&runs_dir, &config.run_id).unwrap();
+        assert_eq!(report.summary.status, "completed");
+        assert!(!crate::strategy::log::run_lock_is_held(
+            &runs_dir,
+            &config.run_id
+        ));
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_completed_run_is_rejected_without_rewriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::for_tests(dir.path().to_path_buf());
+        let config = test_config("twap-done", StrategyMode::Paper, 1);
+        let runs_dir = write_resumable_run(&ctx, &config);
+        let mut ledger = crate::strategy::log::load_run_ledger(&runs_dir, &config.run_id).unwrap();
+        ledger.slices[0].status = StrategySliceStatus::Filled;
+        ledger.status = "completed".to_string();
+        let run_lock = StrategyRunLock::acquire(&runs_dir, &config.run_id).unwrap();
+
+        let err = continue_twap_resume(&ctx, config, ledger, Vec::new(), None, true, run_lock)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code, "STRATEGY_ALREADY_COMPLETE");
+    }
+
+    #[tokio::test]
+    async fn explicit_from_step_acknowledges_unknown_outcomes_without_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::for_tests(dir.path().to_path_buf());
+        let config = test_config("twap-unknown", StrategyMode::AutoExecute, 2);
+        let mut ledger = build_ledger(&config, "2026-05-09T00:00:00Z");
+        let err = VulcanError::tx_failed(crate::commands::trade::TX_STATUS_UNKNOWN, "unknown")
+            .with_tx_signature("sig-1");
+        record_unknown_tx_outcome(&mut ledger, &err, Some(1));
+        assert_eq!(ledger.unknown_tx_outcomes.len(), 1);
+
+        reconcile_unknown_twap_outcomes(&ctx, &mut ledger, true)
+            .await
+            .unwrap();
+
+        assert!(ledger.unknown_tx_outcomes.is_empty());
     }
 }

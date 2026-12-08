@@ -8,22 +8,26 @@
 //!    cooldown-locked / filter-skipped) executes its action and ends the tick.
 //! 5. Update ledger + emit `StrategyTick`.
 
-use crate::commands::market;
+use crate::commands::sizing;
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::indicators::{self, IndicatorRequest, IndicatorSeries};
 use crate::strategy::execution::{
-    dry_run_market, execute_live_market_base_lots, execute_paper_market,
+    dry_run_market, execute_live_market_base_lots, execute_paper_market, market_snapshot,
 };
 use crate::strategy::log::{
     clear_control_request, default_strategy_runs_dir, read_control_request, write_run_ledger,
-    write_run_report,
+    write_run_report, StrategyRunLock,
 };
-use crate::strategy::runner::{emit_strategy_tick, record_strategy_event};
+use crate::strategy::runner::{
+    apply_unknown_tx_resolution, emit_strategy_tick, reconcile_required_error,
+    record_strategy_event, record_unknown_tx_outcome, resolve_unknown_tx_outcomes,
+    UnknownTxResolution, CONFIRM_EACH_PAUSE_REASON,
+};
 use crate::strategy::safety::StrategySafetyPolicy;
 use crate::strategy::ta_rule::{
-    Action, CooldownPolicy, CooldownState, EvaluationContext, IndicatorRef, Rule, SizeSpec,
-    TaStrategyConfig,
+    Action, Cadence, CooldownPolicy, CooldownState, EvaluationContext, IndicatorRef, Rule,
+    SizeSpec, TaStrategyConfig,
 };
 use crate::strategy::twap::{live_position_snapshot_pub, paper_position_snapshot_pub};
 use crate::strategy::types::{
@@ -34,6 +38,7 @@ use crate::strategy::types::{
     StrategySliceStatus, StrategyTick, StrategyWalletContext,
 };
 use chrono::Utc;
+use phoenix_rise::math::MarketCalculator;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -92,7 +97,7 @@ pub async fn run_ta(ctx: &AppContext, input: TaStartInput) -> Result<TaRunResult
     let (config, no_sleep) = build_ta_config(ctx, input).await?;
     let run_id = config.run_id.clone();
     let runs_dir = default_strategy_runs_dir(&ctx.vulcan_dir);
-    match run_ta_config(ctx, config, no_sleep, None, Vec::new()).await {
+    match run_ta_config(ctx, config, no_sleep, None, Vec::new(), None).await {
         Ok(result) => Ok(result),
         Err(err) => {
             // Mark the run as errored so it's visible from monitor/status and resumable.
@@ -132,7 +137,9 @@ pub async fn run_ta_detached(
         run_id.clone(),
     );
     tokio::spawn(async move {
-        if let Err(err) = run_ta_config(ctx.as_ref(), config, no_sleep, None, Vec::new()).await {
+        if let Err(err) =
+            run_ta_config(ctx.as_ref(), config, no_sleep, None, Vec::new(), None).await
+        {
             eprintln!("[strategy:{task_run_id}] detached TA strategy failed: {err}");
             record_strategy_event(
                 ctx.as_ref(),
@@ -248,9 +255,12 @@ pub async fn resume_ta(
     no_sleep: bool,
 ) -> Result<TaRunResult, VulcanError> {
     let runs_dir = default_strategy_runs_dir(&ctx.vulcan_dir);
+    // Lock before reading, so the ledger below is authoritative: no other
+    // runner can record a firing between this read and the next order.
+    // A rejected resume also leaves any pending stop/pause untouched.
+    let run_lock = StrategyRunLock::acquire(&runs_dir, run_id)?;
     let report = crate::strategy::log::load_run_report(&runs_dir, run_id)?;
-    let ledger = crate::strategy::log::load_run_ledger(&runs_dir, run_id)?;
-    clear_control_request(&runs_dir, run_id)?;
+    let mut ledger = crate::strategy::log::load_run_ledger(&runs_dir, run_id)?;
     if ledger.strategy != "ta" {
         return Err(VulcanError::validation(
             "UNSUPPORTED_STRATEGY_RESUME",
@@ -274,8 +284,43 @@ pub async fn resume_ta(
             format!("failed to parse TA strategy config from report: {}", e),
         )
     })?;
+    reconcile_unknown_ta_outcomes(ctx, &mut ledger).await?;
+    clear_control_request(&runs_dir, run_id)?;
     let ticks = crate::strategy::log::read_run_ticks(&runs_dir, run_id).unwrap_or_default();
-    run_ta_config(ctx, config, no_sleep, Some(ledger), ticks).await
+    run_ta_config(ctx, config, no_sleep, Some(ledger), ticks, Some(run_lock)).await
+}
+
+/// Resolve firings whose transaction outcome was unknown before resuming.
+/// TA re-reads the live position every tick, so a resolved firing only needs
+/// its ledger entry settled; an unresolved one blocks the resume.
+async fn reconcile_unknown_ta_outcomes(
+    ctx: &AppContext,
+    ledger: &mut StrategyRunLedger,
+) -> Result<(), VulcanError> {
+    if ledger.unknown_tx_outcomes.is_empty() {
+        return Ok(());
+    }
+    let mut pending = Vec::new();
+    for (outcome, resolution) in resolve_unknown_tx_outcomes(ctx, ledger).await {
+        match &resolution {
+            UnknownTxResolution::StillUnknown(why) => pending.push((outcome, why.clone())),
+            _ => apply_unknown_tx_resolution(
+                ledger,
+                &outcome,
+                &resolution,
+                StrategySliceStatus::Submitted,
+                StrategySliceStatus::Failed,
+            ),
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    Err(reconcile_required_error(
+        &ledger.run_id,
+        &pending,
+        "Check each signature and the live position on-chain, then retry resume once the transaction is confirmed or has failed on-chain.",
+    ))
 }
 
 async fn run_ta_config(
@@ -284,6 +329,7 @@ async fn run_ta_config(
     no_sleep: bool,
     existing_ledger: Option<StrategyRunLedger>,
     mut ticks: Vec<StrategyTick>,
+    run_lock: Option<StrategyRunLock>,
 ) -> Result<TaRunResult, VulcanError> {
     let mode = config.mode;
     let symbol = config.strategy_config.symbol.clone();
@@ -294,6 +340,10 @@ async fn run_ta_config(
         .unwrap_or_else(|| Utc::now().to_rfc3339());
     let started = Instant::now();
     let runs_dir = default_strategy_runs_dir(&ctx.vulcan_dir);
+    let run_lock = match run_lock {
+        Some(lock) => lock,
+        None => StrategyRunLock::acquire(&runs_dir, &run_id)?,
+    };
 
     let mut ledger = existing_ledger.unwrap_or_else(|| build_ledger(&config, &started_at));
     ledger.status = "running".to_string();
@@ -337,7 +387,17 @@ async fn run_ta_config(
         close: tick.market.mark_price,
     });
 
-    for tick_number in start_tick..=max_ticks {
+    // A resumed run whose firing count already reached the cap (e.g. it
+    // paused on an ambiguous final firing) stops before evaluating any tick.
+    if let Some(reason) = max_firings_stop_reason(&config, cooldown.total_firings) {
+        stopped = true;
+        ledger.status = "stopped".to_string();
+        ledger.pause_reason = Some(reason);
+    }
+    let last_tick = if stopped { 0 } else { max_ticks };
+
+    for tick_number in start_tick..=last_tick {
+        run_lock.touch();
         if apply_control_request(&runs_dir, &mut ledger)? {
             stopped = ledger.status == "stopped";
             paused = ledger.status == "paused";
@@ -349,26 +409,17 @@ async fn run_ta_config(
         let market_snap = match market_snapshot(ctx, &symbol).await {
             Ok(m) => m,
             Err(err) => {
-                ledger
-                    .slices
-                    .push(transient_error_slice(tick_number, "market snapshot", &err));
-                ledger.totals.submitted_count += 1;
-                ledger.totals.skipped_count += 1;
-                ledger.last_updated_at = Utc::now().to_rfc3339();
-                write_run_ledger(&runs_dir, &ledger)?;
-                write_partial_report(
+                record_transient_skip(
                     ctx,
                     &runs_dir,
                     &config,
-                    &ledger,
+                    &mut ledger,
                     &ticks,
                     &progress,
                     cooldown.total_firings,
+                    transient_error_slice(tick_number, "market snapshot", &err),
                 )?;
-                let delay = cadence.delay_seconds(Utc::now().timestamp().max(0) as u64);
-                if !no_sleep && delay > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                }
+                sleep_until_next_tick(&cadence, no_sleep).await;
                 continue;
             }
         };
@@ -389,15 +440,26 @@ async fn run_ta_config(
                 StrategyAccountHealth::default(),
             ),
             StrategyMode::ConfirmEach | StrategyMode::AutoExecute => {
-                live_position_snapshot_pub(ctx, &symbol, market_snap.mark_price)
-                    .await
-                    .unwrap_or_else(|err| {
-                        let health = StrategyAccountHealth {
-                            risk_state: Some(format!("snapshot_error: {}", err.code)),
-                            ..Default::default()
-                        };
-                        (StrategyPositionSnapshot::default(), health)
-                    })
+                // A failed live snapshot (e.g. one HTTP 429) leaves account
+                // health unknown: skip this tick rather than trade blind or
+                // abort the run on the health guard.
+                match live_position_snapshot_pub(ctx, &symbol, market_snap.mark_price).await {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        record_transient_skip(
+                            ctx,
+                            &runs_dir,
+                            &config,
+                            &mut ledger,
+                            &ticks,
+                            &progress,
+                            cooldown.total_firings,
+                            transient_error_slice(tick_number, "position snapshot", &err),
+                        )?;
+                        sleep_until_next_tick(&cadence, no_sleep).await;
+                        continue;
+                    }
+                }
             }
         };
 
@@ -416,28 +478,17 @@ async fn run_ta_config(
         let indicator_cache = match compute_indicator_cache(ctx, &symbol, &indicator_refs).await {
             Ok(cache) => cache,
             Err(err) => {
-                ledger.slices.push(transient_error_slice(
-                    tick_number,
-                    "indicator computation",
-                    &err,
-                ));
-                ledger.totals.submitted_count += 1;
-                ledger.totals.skipped_count += 1;
-                ledger.last_updated_at = Utc::now().to_rfc3339();
-                write_run_ledger(&runs_dir, &ledger)?;
-                write_partial_report(
+                record_transient_skip(
                     ctx,
                     &runs_dir,
                     &config,
-                    &ledger,
+                    &mut ledger,
                     &ticks,
                     &progress,
                     cooldown.total_firings,
+                    transient_error_slice(tick_number, "indicator computation", &err),
                 )?;
-                let delay = cadence.delay_seconds(Utc::now().timestamp().max(0) as u64);
-                if !no_sleep && delay > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                }
+                sleep_until_next_tick(&cadence, no_sleep).await;
                 continue;
             }
         };
@@ -510,6 +561,8 @@ async fn run_ta_config(
             {
                 Ok((planned, execution, status, side)) => (planned, execution, status, side),
                 Err(err) => {
+                    let unknown_outcome =
+                        record_unknown_tx_outcome(&mut ledger, &err, Some(tick_number));
                     let planned = StrategyPlannedAction {
                         action: record.rule_name.clone(),
                         order_type: "market".to_string(),
@@ -522,15 +575,21 @@ async fn run_ta_config(
                     };
                     let execution = StrategyExecution {
                         action: "error".to_string(),
+                        tx_signature: err.tx_signature.clone(),
                         note: Some(format!("{}: {}", err.code, err.message)),
                         ..Default::default()
                     };
-                    (
-                        planned,
-                        execution,
-                        StrategySliceStatus::Failed,
-                        StrategySide::Buy,
-                    )
+                    // An unknown-outcome tx pauses the run so it is
+                    // reconciled before any further order is sent.
+                    let status = if let Some(reason) = unknown_outcome {
+                        paused = true;
+                        ledger.status = "paused".to_string();
+                        ledger.pause_reason = Some(reason);
+                        StrategySliceStatus::Paused
+                    } else {
+                        StrategySliceStatus::Failed
+                    };
+                    (planned, execution, status, StrategySide::Buy)
                 }
             }
         } else {
@@ -594,11 +653,15 @@ async fn run_ta_config(
                 None
             },
             updated_at: Utc::now().to_rfc3339(),
-            pause_reason: None,
-            error_code: if matches!(status, StrategySliceStatus::Failed) {
-                Some("RULE_ACTION_FAILED".to_string())
-            } else {
-                None
+            pause_reason: matches!(status, StrategySliceStatus::Paused)
+                .then(|| execution.note.clone())
+                .flatten(),
+            error_code: match status {
+                StrategySliceStatus::Failed => Some("RULE_ACTION_FAILED".to_string()),
+                StrategySliceStatus::Paused => {
+                    Some(crate::commands::trade::TX_STATUS_UNKNOWN.to_string())
+                }
+                _ => None,
             },
             note: firing
                 .as_ref()
@@ -653,16 +716,18 @@ async fn run_ta_config(
         };
 
         let final_tick = !config.run_until_stopped && tick_number >= config.max_ticks;
-        let stop_reason = if let Some(max) = config.strategy_config.max_firings {
-            if max > 0 && cooldown.total_firings >= max {
-                Some(format!("max_firings {} reached; stopping", max))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let stop_reason = max_firings_stop_reason(&config, cooldown.total_firings);
         let firings_cap_hit = stop_reason.is_some();
+        if !paused
+            && !final_tick
+            && !firings_cap_hit
+            && confirm_each_pauses_after_firing(mode, status)
+        {
+            paused = true;
+            ledger.status = "paused".to_string();
+            ledger.pause_reason = Some(CONFIRM_EACH_PAUSE_REASON.to_string());
+        }
+        let halts = final_tick || firings_cap_hit || paused;
 
         let tick = StrategyTick {
             run_id: run_id.clone(),
@@ -684,15 +749,19 @@ async fn run_ta_config(
             next_tick: {
                 let delay = cadence.delay_seconds(Utc::now().timestamp().max(0) as u64);
                 StrategyNextTick {
-                    next_tick_at: if final_tick || firings_cap_hit {
+                    next_tick_at: if halts {
                         None
                     } else {
                         Some((Utc::now() + chrono::Duration::seconds(delay as i64)).to_rfc3339())
                     },
-                    delay_seconds: (!final_tick && !firings_cap_hit).then_some(delay),
-                    stop_reason: stop_reason
-                        .clone()
-                        .or_else(|| final_tick.then(|| "max_ticks_reached".to_string())),
+                    delay_seconds: (!halts).then_some(delay),
+                    stop_reason: if paused {
+                        ledger.pause_reason.clone()
+                    } else {
+                        stop_reason
+                            .clone()
+                            .or_else(|| final_tick.then(|| "max_ticks_reached".to_string()))
+                    },
                 }
             },
         };
@@ -716,6 +785,11 @@ async fn run_ta_config(
             cooldown.total_firings,
         )?;
 
+        // A pause (unknown tx outcome or confirm_each) wins over the firing
+        // cap so the run stays resumable for reconciliation.
+        if paused {
+            break;
+        }
         if firings_cap_hit {
             stopped = true;
             ledger.status = "stopped".to_string();
@@ -785,6 +859,14 @@ async fn run_ta_config(
     write_run_report(&runs_dir, &report)?;
     record_strategy_event(ctx, "strategy.ta.complete", &report, None);
     Ok(TaRunResult { report })
+}
+
+fn max_firings_stop_reason(config: &TaRunConfig, total_firings: u32) -> Option<String> {
+    config
+        .strategy_config
+        .max_firings
+        .filter(|&max| max > 0 && total_firings >= max)
+        .map(|max| format!("max_firings {max} reached; stopping"))
 }
 
 // ── Action dispatch ────────────────────────────────────────────────────────
@@ -969,7 +1051,7 @@ async fn dispatch_action(
             };
             let tokens = tokens_full * fraction;
             let lots_hint = lots_opt
-                .map(|full| ((full as f64) * fraction).round().max(1.0) as u64)
+                .map(|full| fraction_of_lots(full, *fraction))
                 .unwrap_or(0);
             let lots = lots_from_position(ctx, symbol, lots_hint, tokens).await?;
             let planned = StrategyPlannedAction {
@@ -1030,23 +1112,29 @@ async fn resolve_open_size(
     size: &SizeSpec,
     market: &StrategyMarketSnapshot,
 ) -> Result<(f64, u64), VulcanError> {
-    let decimals = base_lots_decimals(ctx, symbol).await?;
-    let scale = 10f64.powi(decimals as i32);
-    let (tokens, lots) = match size {
-        SizeSpec::Tokens(t) => {
-            let lots = (t * scale).round().max(1.0) as u64;
-            (lots as f64 / scale, lots)
-        }
-        SizeSpec::Lots(l) => {
-            let lots = *l;
-            (lots as f64 / scale, lots)
-        }
-        SizeSpec::Notional(n) => {
-            let lots = ((n / market.mark_price) * scale).round().max(1.0) as u64;
-            (lots as f64 / scale, lots)
-        }
+    let metadata = ctx.metadata().await?;
+    let calc = sizing::market_calculator(metadata, symbol)?;
+    open_size(calc, size, market.mark_price)
+}
+
+/// Entry size as (tokens, base lots). Token and notional sizes round down,
+/// and a size below one lot is an error rather than being raised to one lot.
+fn open_size(
+    calc: &MarketCalculator,
+    size: &SizeSpec,
+    mark_price: f64,
+) -> Result<(f64, u64), VulcanError> {
+    let lots = match size {
+        SizeSpec::Tokens(t) => sizing::tokens_to_base_lots(calc, *t)?,
+        SizeSpec::Lots(l) => *l,
+        SizeSpec::Notional(n) => sizing::notional_to_base_lots(calc, *n, mark_price)?,
     };
-    Ok((tokens, lots))
+    Ok((sizing::base_lots_to_tokens(calc, lots), lots))
+}
+
+/// `fraction` of `full` base lots, rounded down.
+fn fraction_of_lots(full: u64, fraction: f64) -> u64 {
+    ((full as f64) * fraction).floor() as u64
 }
 
 fn close_target(position: &StrategyPositionSnapshot) -> Option<(StrategySide, f64, Option<u64>)> {
@@ -1074,17 +1162,9 @@ async fn lots_from_position(
     if lots_hint > 0 {
         return Ok(lots_hint);
     }
-    let decimals = base_lots_decimals(ctx, symbol).await?;
-    let scale = 10f64.powi(decimals as i32);
-    Ok((tokens * scale).round().max(1.0) as u64)
-}
-
-async fn base_lots_decimals(ctx: &AppContext, symbol: &str) -> Result<i8, VulcanError> {
     let metadata = ctx.metadata().await?;
-    let market = metadata.get_market(symbol).ok_or_else(|| {
-        VulcanError::validation("UNKNOWN_MARKET", format!("Unknown market: {}", symbol))
-    })?;
-    Ok(market.base_lots_decimals)
+    let calc = sizing::market_calculator(metadata, symbol)?;
+    sizing::tokens_to_base_lots(calc, tokens)
 }
 
 fn apply_position_cap(
@@ -1273,6 +1353,48 @@ async fn compute_indicator_cache(
 
 /// Build a `skipped` ledger entry for a transient error so the run stays
 /// resumable instead of crashing.
+/// `confirm_each` stops after every executed firing, so the next firing needs
+/// an explicit resume.
+fn confirm_each_pauses_after_firing(mode: StrategyMode, status: StrategySliceStatus) -> bool {
+    mode == StrategyMode::ConfirmEach && status == StrategySliceStatus::Filled
+}
+
+/// Record a skipped tick for a transient fetch failure and persist the
+/// ledger and partial report.
+#[allow(clippy::too_many_arguments)]
+fn record_transient_skip(
+    ctx: &AppContext,
+    runs_dir: &std::path::Path,
+    config: &TaRunConfig,
+    ledger: &mut StrategyRunLedger,
+    ticks: &[StrategyTick],
+    progress: &StrategyProgress,
+    total_firings: u32,
+    slice: StrategyLedgerSlice,
+) -> Result<(), VulcanError> {
+    ledger.slices.push(slice);
+    ledger.totals.submitted_count += 1;
+    ledger.totals.skipped_count += 1;
+    ledger.last_updated_at = Utc::now().to_rfc3339();
+    write_run_ledger(runs_dir, ledger)?;
+    write_partial_report(
+        ctx,
+        runs_dir,
+        config,
+        ledger,
+        ticks,
+        progress,
+        total_firings,
+    )
+}
+
+async fn sleep_until_next_tick(cadence: &Cadence, no_sleep: bool) {
+    let delay = cadence.delay_seconds(Utc::now().timestamp().max(0) as u64);
+    if !no_sleep && delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+    }
+}
+
 fn transient_error_slice(tick: u32, stage: &str, err: &VulcanError) -> StrategyLedgerSlice {
     let now = Utc::now().to_rfc3339();
     StrategyLedgerSlice {
@@ -1416,22 +1538,11 @@ fn build_ledger(config: &TaRunConfig, started_at: &str) -> StrategyRunLedger {
         slices: Vec::new(),
         last_updated_at: started_at.to_string(),
         pause_reason: None,
+        unknown_tx_outcomes: Vec::new(),
         safety_policy: Some(
             serde_json::to_value(&config.safety_policy).unwrap_or(serde_json::Value::Null),
         ),
     }
-}
-
-async fn market_snapshot(
-    ctx: &AppContext,
-    symbol: &str,
-) -> Result<StrategyMarketSnapshot, VulcanError> {
-    let ticker = market::execute_ticker_inner(ctx, symbol).await?;
-    Ok(StrategyMarketSnapshot {
-        mark_price: ticker.mark_price,
-        mid_price: ticker.mid_price,
-        funding_rate: ticker.funding_rate,
-    })
 }
 
 fn apply_control_request(
@@ -1617,6 +1728,33 @@ mod tests {
     use super::*;
     use crate::strategy::ta_rule::TaStrategyConfig;
 
+    fn sol_calc() -> MarketCalculator {
+        MarketCalculator::new(3, phoenix_rise::math::QuoteLotsPerBaseLotPerTick::new(1))
+    }
+
+    #[test]
+    fn open_size_never_rounds_above_budget() {
+        // $1.999 at $100 is 19.99 lots; `.round()` used to size 20 lots.
+        let (tokens, lots) = open_size(&sol_calc(), &SizeSpec::Notional(1.999), 100.0).unwrap();
+        assert_eq!(lots, 19);
+        assert!(tokens * 100.0 <= 1.999);
+        let (_, lots) = open_size(&sol_calc(), &SizeSpec::Tokens(0.0019), 100.0).unwrap();
+        assert_eq!(lots, 1);
+    }
+
+    #[test]
+    fn open_size_below_one_lot_is_rejected_not_raised() {
+        // `.max(1.0)` used to turn a $0.05 budget into one $0.10 lot.
+        let err = open_size(&sol_calc(), &SizeSpec::Notional(0.05), 100.0).unwrap_err();
+        assert_eq!(err.code, "SIZE_TOO_SMALL");
+    }
+
+    #[test]
+    fn reduce_fraction_rounds_down() {
+        assert_eq!(fraction_of_lots(3, 0.5), 1);
+        assert_eq!(fraction_of_lots(1, 0.5), 0);
+    }
+
     fn config_with(max_ticks: u32, run_until_stopped: bool) -> TaRunConfig {
         TaRunConfig {
             run_id: "test".to_string(),
@@ -1733,5 +1871,124 @@ mod tests {
             .remove("position_after_action");
         let back: StrategyTick = serde_json::from_value(value).unwrap();
         assert!(back.position_after_action.is_none());
+    }
+
+    #[tokio::test]
+    async fn resume_is_rejected_while_runner_lock_is_held_and_keeps_stop_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::for_tests(dir.path().to_path_buf());
+        let runs_dir = default_strategy_runs_dir(&ctx.vulcan_dir);
+        let config = config_with(10, false);
+        let mut ledger = build_ledger(&config, "2026-05-09T00:00:00Z");
+        ledger.status = "paused".to_string();
+        write_run_ledger(&runs_dir, &ledger).unwrap();
+        write_partial_report(
+            &ctx,
+            &runs_dir,
+            &config,
+            &ledger,
+            &[],
+            &StrategyProgress::default(),
+            0,
+        )
+        .unwrap();
+        let _live_runner = StrategyRunLock::acquire(&runs_dir, &config.run_id).unwrap();
+        crate::strategy::log::write_control_request(
+            &runs_dir,
+            &config.run_id,
+            &StrategyControlRequest {
+                action: crate::strategy::types::StrategyControlAction::Stop,
+                requested_at: "2026-05-09T00:00:00Z".to_string(),
+                reason: None,
+            },
+        )
+        .unwrap();
+
+        let err = resume_ta(&ctx, &config.run_id, true).await.unwrap_err();
+
+        assert_eq!(err.code, "STRATEGY_RUN_LOCKED");
+        assert!(read_control_request(&runs_dir, &config.run_id)
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn resume_at_max_firings_stops_without_evaluating_another_tick() {
+        // A run that paused on an ambiguous firing which reached max_firings
+        // used to evaluate (and possibly execute) one more tick on resume.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::for_tests(dir.path().to_path_buf());
+        let runs_dir = default_strategy_runs_dir(&ctx.vulcan_dir);
+        let mut config = config_with(10, false);
+        config.strategy_config.max_firings = Some(2);
+        let mut ledger = build_ledger(&config, "2026-05-09T00:00:00Z");
+        ledger.status = "paused".to_string();
+        ledger.slices.push(StrategyLedgerSlice {
+            index: 1,
+            scheduled_at: "2026-05-09T00:00:00Z".to_string(),
+            planned_notional_usdc: None,
+            planned_tokens: None,
+            executable_notional_usdc: None,
+            executable_tokens: None,
+            executable_base_lots: None,
+            status: StrategySliceStatus::Submitted,
+            tx_signature: Some("sig".to_string()),
+            fill_id: None,
+            fill_price: None,
+            fill_tokens: None,
+            fill_notional_usdc: None,
+            fee: None,
+            submitted_at: None,
+            filled_at: None,
+            updated_at: "2026-05-09T00:00:00Z".to_string(),
+            pause_reason: None,
+            error_code: None,
+            note: None,
+            rounding_note: None,
+            metadata: Some(serde_json::json!({
+                "cooldown_state": { "total_firings": 2 },
+            })),
+        });
+        write_run_ledger(&runs_dir, &ledger).unwrap();
+        write_partial_report(
+            &ctx,
+            &runs_dir,
+            &config,
+            &ledger,
+            &[],
+            &StrategyProgress::default(),
+            2,
+        )
+        .unwrap();
+
+        let result = resume_ta(&ctx, &config.run_id, true).await.unwrap();
+
+        let stored = crate::strategy::log::load_run_ledger(&runs_dir, &config.run_id).unwrap();
+        assert_eq!(stored.status, "stopped");
+        assert_eq!(stored.slices.len(), 1, "no tick may be evaluated");
+        assert!(stored
+            .pause_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("max_firings 2")));
+        let report = crate::strategy::log::load_run_report(&runs_dir, &config.run_id).unwrap();
+        assert_eq!(report.summary.status, "stopped");
+        assert!(report.ticks.is_empty());
+        assert_eq!(result.report.summary.status, "stopped");
+    }
+
+    #[test]
+    fn confirm_each_pauses_only_after_an_executed_firing() {
+        assert!(confirm_each_pauses_after_firing(
+            StrategyMode::ConfirmEach,
+            StrategySliceStatus::Filled
+        ));
+        assert!(!confirm_each_pauses_after_firing(
+            StrategyMode::ConfirmEach,
+            StrategySliceStatus::Skipped
+        ));
+        assert!(!confirm_each_pauses_after_firing(
+            StrategyMode::AutoExecute,
+            StrategySliceStatus::Filled
+        ));
     }
 }

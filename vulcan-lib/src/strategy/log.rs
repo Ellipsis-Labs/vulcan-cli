@@ -184,6 +184,149 @@ pub fn list_run_summaries(
     Ok(entries)
 }
 
+/// Exclusive local runner lock for one strategy run, held as an OS advisory
+/// lock on an open handle for the runner's lifetime. The OS releases it when
+/// the handle closes (drop or process exit), so a stalled runner keeps it and
+/// a crashed one gives it up. The lock file itself is never removed: removing
+/// it could unlink a file another runner has since locked.
+#[derive(Debug)]
+pub(crate) struct StrategyRunLock {
+    file: File,
+}
+
+impl StrategyRunLock {
+    pub(crate) fn acquire(runs_dir: &Path, run_id: &str) -> Result<Self, VulcanError> {
+        fs::create_dir_all(runs_dir)
+            .map_err(|e| VulcanError::io("STRATEGY_RUN_DIR_FAILED", e.to_string()))?;
+        let path = run_lock_path(runs_dir, run_id);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| VulcanError::io("STRATEGY_LOCK_CREATE_FAILED", e.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(VulcanError::validation(
+                    "STRATEGY_RUN_LOCKED",
+                    format!(
+                        "strategy run {run_id} already has an active local runner; stop that process before resuming"
+                    ),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(VulcanError::io(
+                    "STRATEGY_LOCK_CREATE_FAILED",
+                    e.to_string(),
+                ));
+            }
+        }
+        set_private_permissions(&path);
+        if let Some(legacy_pid) = active_legacy_lock_pid(&file) {
+            return Err(VulcanError::validation(
+                "STRATEGY_RUN_LOCKED",
+                format!(
+                    "strategy run {run_id} has a legacy pre-0.7.0 lock owned by live pid {legacy_pid}; stop that process before resuming"
+                ),
+            ));
+        }
+        let lock = Self { file };
+        lock.write_heartbeat("started_at")
+            .map_err(|e| VulcanError::io("STRATEGY_LOCK_WRITE_FAILED", e.to_string()))?;
+        Ok(lock)
+    }
+
+    /// Record a heartbeat through the locked handle, for status displays.
+    pub(crate) fn touch(&self) {
+        let _ = self.write_heartbeat("updated_at");
+    }
+
+    fn write_heartbeat(&self, label: &str) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = &self.file;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        writeln!(
+            file,
+            "flock=1\npid={}\n{label}={}",
+            std::process::id(),
+            chrono::Utc::now().to_rfc3339()
+        )
+    }
+}
+
+impl Drop for StrategyRunLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Whether some runner currently holds the run's lock. Probes with a
+/// non-blocking lock attempt on a separate handle and releases it at once.
+pub(crate) fn run_lock_is_held(runs_dir: &Path, run_id: &str) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .open(run_lock_path(runs_dir, run_id))
+    else {
+        return false;
+    };
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Ok(()) => {
+            let legacy_held = active_legacy_lock_pid(&file).is_some();
+            let _ = file.unlock();
+            legacy_held
+        }
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
+/// Detect a lock file written by a pre-0.7.0 runner (which used `create_new`
+/// without an OS advisory lock and did not write `flock=1`) whose PID is still
+/// alive, so an upgraded CLI refuses to resume a grid while an older runner is
+/// still maintaining it.
+fn active_legacy_lock_pid(mut file: &File) -> Option<u32> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).ok()?;
+    if contents.trim().is_empty() || contents.lines().any(|line| line.trim() == "flock=1") {
+        return None;
+    }
+    let pid = contents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid="))?
+        .parse::<u32>()
+        .ok()?;
+    legacy_pid_is_alive(pid).then_some(pid)
+}
+
+#[cfg(unix)]
+fn legacy_pid_is_alive(pid: u32) -> bool {
+    let Ok(pid) = std::ffi::c_int::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let ret = unsafe { kill(pid, 0) };
+    if ret == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+#[cfg(not(unix))]
+fn legacy_pid_is_alive(_pid: u32) -> bool {
+    // Fail closed on non-Unix platforms if a pre-0.7.0 lock file is present.
+    true
+}
+
 #[cfg(unix)]
 fn set_private_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -192,3 +335,100 @@ fn set_private_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 fn set_private_permissions(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_lock_is_exclusive_until_dropped_and_leaves_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = StrategyRunLock::acquire(dir.path(), "run").unwrap();
+        assert!(run_lock_is_held(dir.path(), "run"));
+        let err = StrategyRunLock::acquire(dir.path(), "run").unwrap_err();
+        assert_eq!(err.code, "STRATEGY_RUN_LOCKED");
+
+        // A heartbeat must not release or replace the held lock.
+        first.touch();
+        assert!(StrategyRunLock::acquire(dir.path(), "run").is_err());
+
+        drop(first);
+        assert!(run_lock_path(dir.path(), "run").exists());
+        // Another test thread's fork can briefly share this lock's open file
+        // description until its exec closes it, so allow a short release lag.
+        let released = (0..100).any(|_| {
+            let free = !run_lock_is_held(dir.path(), "run");
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            free
+        });
+        assert!(released, "dropping the lock must release it");
+        let second = StrategyRunLock::acquire(dir.path(), "run").unwrap();
+        assert!(StrategyRunLock::acquire(dir.path(), "run").is_err());
+        drop(second);
+    }
+
+    #[test]
+    fn run_lock_held_by_another_process_blocks_acquire_until_it_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = run_lock_path(dir.path(), "run");
+        fs::write(&path, "").unwrap();
+        // `flock(1)` is not on macOS, so hold the lock from a child Python.
+        let script = "import fcntl,sys,time\nf=open(sys.argv[1],'r+')\nfcntl.flock(f,fcntl.LOCK_EX)\nprint('locked',flush=True)\ntime.sleep(30)\n";
+        let Ok(mut child) = std::process::Command::new("python3")
+            .args(["-c", script])
+            .arg(&path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            eprintln!("python3 unavailable; skipping cross-process lock test");
+            return;
+        };
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "locked");
+
+        let err = StrategyRunLock::acquire(dir.path(), "run").unwrap_err();
+        assert_eq!(err.code, "STRATEGY_RUN_LOCKED");
+        assert!(run_lock_is_held(dir.path(), "run"));
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(StrategyRunLock::acquire(dir.path(), "run").is_ok());
+    }
+
+    #[test]
+    fn legacy_lock_file_with_live_pid_blocks_acquire_and_dead_pid_is_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_path = run_lock_path(dir.path(), "legacy-live");
+        // Pre-0.7.0 format: no `flock=1` marker, owned by a live PID (our own process).
+        fs::write(
+            &live_path,
+            format!(
+                "pid={}\nstarted_at=2026-01-01T00:00:00Z\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+
+        assert!(run_lock_is_held(dir.path(), "legacy-live"));
+        let err = StrategyRunLock::acquire(dir.path(), "legacy-live").unwrap_err();
+        assert_eq!(err.code, "STRATEGY_RUN_LOCKED");
+
+        // Dead/non-existent PID: upgraded runner takes over and writes `flock=1`.
+        let dead_path = run_lock_path(dir.path(), "legacy-dead");
+        fs::write(
+            &dead_path,
+            "pid=99999999\nstarted_at=2026-01-01T00:00:00Z\n",
+        )
+        .unwrap();
+        assert!(!run_lock_is_held(dir.path(), "legacy-dead"));
+        let lock = StrategyRunLock::acquire(dir.path(), "legacy-dead").unwrap();
+        let contents = fs::read_to_string(&dead_path).unwrap();
+        assert!(contents.lines().any(|line| line.trim() == "flock=1"));
+        drop(lock);
+    }
+}

@@ -279,7 +279,7 @@ Report every accepted order plus the full transaction signature.
 
 ## Attaching TP/SL
 
-`vulcan_trade_multi_limit` supports **native per-leg TP/SL** via optional `tp` and `sl` on each bid/ask entry. When any leg carries tp/sl the call still submits in **one transaction** (Phoenix's multi_limit instruction cannot bundle conditionals itself, so the SDK expands the batch to N individual `place_limit_order_with_conditionals` ixs in the same tx). `slide` is ignored on that path; entries are post-only.
+`vulcan_trade_multi_limit` supports **native per-leg TP/SL** via optional `tp` and `sl` on each bid/ask entry. When any leg carries tp/sl the call still submits in **one transaction** (Phoenix's multi_limit instruction cannot bundle conditionals itself, so the SDK expands the batch to N individual `place_limit_order_with_conditionals` ixs in the same tx). Entries are post-only on both paths and honor `slide`. Pass `reduce_only: true` to mark every leg reduce-only.
 
 Three TP/SL models exist for a scale ladder:
 

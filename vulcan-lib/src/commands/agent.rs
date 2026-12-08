@@ -987,7 +987,7 @@ fn health_next_steps(
         steps.push("Set a default wallet: vulcan wallet set-default <NAME>".to_string());
     }
     if live_readiness.has_default_wallet && !status.trader.registered {
-        steps.push("Register the trader account: vulcan account register --yes (or add --referral-code <CODE> when applicable).".to_string());
+        steps.push("Register the trader account: vulcan account register --yes (builder onboarding, no referral code needed; add --referral-code <CODE> if you have one).".to_string());
     }
     if status.trader.registered {
         steps.push("Wallet funds and deposited collateral are separate. Check deposited collateral and positions: vulcan portfolio -o json".to_string());

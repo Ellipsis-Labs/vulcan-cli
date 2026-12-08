@@ -4,12 +4,10 @@ use crate::cli::position::PositionCommand;
 use crate::context::AppContext;
 use crate::error::VulcanError;
 use crate::output::{render_success, TableRenderable};
-use phoenix_rise::api::decimal_from_signed_base_lots;
 use phoenix_rise::ix::types::Side;
-use phoenix_rise::math::SignedBaseLots;
-use phoenix_rise::types::prelude::Decimal as UiDecimal;
 use serde::Serialize;
 use solana_pubkey::Pubkey;
+use std::str::FromStr;
 
 // ── Result types ────────────────────────────────────────────────────────
 
@@ -93,6 +91,16 @@ pub struct PositionDetailResult {
     pub initial_margin: String,
     pub maintenance_margin: String,
     pub liquidation_price: String,
+    /// `hawkeye` when `liquidation_price` came from an on-chain Hawkeye
+    /// simulation (used when the subaccount holds spot collateral), else
+    /// `local` (SDK margin math on the API snapshot).
+    pub liquidation_price_source: String,
+    /// The local estimate, kept when Hawkeye supplied `liquidation_price`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_liquidation_price: Option<String>,
+    /// Why the Hawkeye lookup was skipped or failed, when it was attempted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hawkeye_error: Option<String>,
     pub take_profit_price: Option<String>,
     pub stop_loss_price: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -120,7 +128,16 @@ impl TableRenderable for PositionDetailResult {
         println!("  Position value: {}", self.position_value);
         println!("  Initial margin: {}", self.initial_margin);
         println!("  Maintenance margin: {}", self.maintenance_margin);
-        println!("  Liquidation price: {}", self.liquidation_price);
+        println!(
+            "  Liquidation price: {} ({})",
+            self.liquidation_price, self.liquidation_price_source
+        );
+        if let Some(local) = &self.local_liquidation_price {
+            println!("  Local estimate: {}", local);
+        }
+        if let Some(err) = &self.hawkeye_error {
+            println!("  Hawkeye unavailable: {}", err);
+        }
         if let Some(tp) = &self.take_profit_price {
             println!("  Take profit: {}", tp);
         }
@@ -156,6 +173,18 @@ pub struct CloseResult {
     pub swept_subaccount: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sweep_skipped_reason: Option<String>,
+    /// Spot collateral assets (hex indexes) swept with the USDC.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub spot_assets_swept: Vec<String>,
+    /// Slippage bound applied to the reduce-only market order, in bps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slippage_bps: Option<u32>,
+    /// Worst acceptable fill price (the order's limit price).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_price: Option<f64>,
+    /// Set when the close went out without a slippage bound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slippage_warning: Option<String>,
 }
 
 impl TableRenderable for CloseResult {
@@ -187,6 +216,12 @@ impl TableRenderable for CloseResult {
         if let Some(reason) = &self.sweep_skipped_reason {
             println!("  Collateral sweep skipped: {}", reason);
         }
+        if let Some(worst) = self.worst_price {
+            println!("  Worst price: ${:.4}", worst);
+        }
+        if let Some(warning) = &self.slippage_warning {
+            println!("  Warning: {}", warning);
+        }
         if let Some(sig) = &self.tx_signature {
             println!("  Tx: {}", sig);
         }
@@ -196,13 +231,15 @@ impl TableRenderable for CloseResult {
 #[derive(Debug, Serialize)]
 pub struct CloseAllResult {
     pub closed: Vec<CloseResult>,
+    /// Positions whose close failed; `closed` keeps the ones that succeeded.
+    pub failed: Vec<crate::commands::trade::BatchItemFailure>,
     pub total_closed: usize,
     pub dry_run: bool,
 }
 
 impl TableRenderable for CloseAllResult {
     fn render_table(&self) {
-        if self.closed.is_empty() {
+        if self.closed.is_empty() && self.failed.is_empty() {
             println!("No open positions to close.");
             return;
         }
@@ -217,6 +254,9 @@ impl TableRenderable for CloseAllResult {
                 print!("  tx: {}", sig);
             }
             println!();
+        }
+        for f in &self.failed {
+            println!("  {} — FAILED [{}]: {}", f.symbol, f.code, f.message);
         }
     }
 }
@@ -477,6 +517,18 @@ pub async fn execute_show_inner(
         }
     }
 
+    let local_liq = format_liq_price(&pos.liquidation_price.ui);
+    let (liquidation_price, liquidation_price_source, local_liquidation_price, hawkeye_error) =
+        if trader_view.spot_collaterals.is_empty() {
+            (local_liq, "local", None, None)
+        } else {
+            match hawkeye_liquidation_price(ctx, &trader_view.trader_key, &pos.symbol).await {
+                Ok(Some(price)) => (price, "hawkeye", Some(local_liq), None),
+                Ok(None) => ("N/A".to_string(), "hawkeye", Some(local_liq), None),
+                Err(err) => (local_liq, "local", None, Some(err)),
+            }
+        };
+
     Ok(PositionDetailResult {
         symbol: pos.symbol.clone(),
         side: position_side(&pos.position_size.ui).to_string(),
@@ -487,7 +539,10 @@ pub async fn execute_show_inner(
         position_value: pos.position_value.ui.clone(),
         initial_margin: pos.initial_margin.ui.clone(),
         maintenance_margin: pos.maintenance_margin.ui.clone(),
-        liquidation_price: format_liq_price(&pos.liquidation_price.ui),
+        liquidation_price,
+        liquidation_price_source: liquidation_price_source.to_string(),
+        local_liquidation_price,
+        hawkeye_error,
         take_profit_price: pos.take_profit_price.as_ref().map(|d| d.ui.clone()),
         stop_loss_price: pos.stop_loss_price.as_ref().map(|d| d.ui.clone()),
         tp_levels,
@@ -498,22 +553,177 @@ pub async fn execute_show_inner(
     })
 }
 
+/// Upper bound on a Hawkeye simulation so a slow RPC never stalls a read.
+const HAWKEYE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Authoritative liquidation price from an on-chain Hawkeye simulation.
+/// Spot collateral is valued on-chain with live oracle/index prices and the
+/// exact discount curve, which the local estimate can only approximate.
+/// Errors are returned as text so the caller can fall back to the local
+/// estimate without failing the read.
+async fn hawkeye_liquidation_price(
+    ctx: &AppContext,
+    trader_key: &str,
+    symbol: &str,
+) -> Result<Option<String>, String> {
+    let trader = Pubkey::from_str(trader_key).map_err(|e| format!("invalid trader key: {e}"))?;
+    let metadata = ctx.metadata().await.map_err(|e| e.message)?;
+    let symbol_upper = symbol.to_ascii_uppercase();
+    let asset_id = metadata
+        .get_market(&symbol_upper)
+        .map(|m| m.asset_id)
+        .ok_or_else(|| format!("unknown market {symbol_upper}"))?;
+    let calc = crate::commands::sizing::market_calculator(metadata, &symbol_upper)
+        .map_err(|e| e.message)?;
+    let client =
+        phoenix_rise::core::PhoenixHawkeyeClient::new(ctx.config.network.rpc_url.clone(), metadata);
+    let sim = tokio::time::timeout(
+        HAWKEYE_TIMEOUT,
+        client.view_liquidation_price_for_trader(trader, asset_id),
+    )
+    .await
+    .map_err(|_| "Hawkeye simulation timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok(crate::commands::collateral::hawkeye_liquidation_price(
+        &sim.value, calc,
+    ))
+}
+
+/// Close and reduce orders may only shrink the position, so they always
+/// carry the reduce-only flag and require the full requested quantity to fill
+/// so a partial IOC fill cannot be reported as a completed close/reduce.
+fn reduce_only_ticket(
+    authority: Pubkey,
+    trader_account: Pubkey,
+    symbol: &str,
+    side: Side,
+    num_base_lots: u64,
+) -> phoenix_rise::core::MarketOrderTicketBuilder {
+    crate::commands::trade::market_order_ticket(
+        authority,
+        trader_account,
+        symbol,
+        side,
+        num_base_lots,
+        true,
+    )
+    .min_base_lots_to_fill(num_base_lots)
+}
+
+/// Base lots for `position reduce`: a positive whole number of lots no larger
+/// than the open position.
+fn validate_reduce_base_lots(size: f64, position_base_lots: u64) -> Result<u64, VulcanError> {
+    if !size.is_finite() || size <= 0.0 {
+        return Err(VulcanError::validation(
+            "INVALID_REDUCE_SIZE",
+            format!("reduce size must be a positive number of base lots, got {size}"),
+        ));
+    }
+    let num_base_lots = size as u64;
+    if num_base_lots == 0 {
+        return Err(VulcanError::validation(
+            "INVALID_REDUCE_SIZE",
+            format!("reduce size {size} rounds down to 0 base lots"),
+        ));
+    }
+    if num_base_lots > position_base_lots {
+        return Err(VulcanError::validation(
+            "REDUCE_SIZE_EXCEEDS_POSITION",
+            format!(
+                "reduce size {num_base_lots} base lots exceeds the open position of {position_base_lots} base lots; use `position close` to close it fully"
+            ),
+        ));
+    }
+    Ok(num_base_lots)
+}
+
 pub async fn execute_close_inner(
     ctx: &AppContext,
     symbol: &str,
 ) -> Result<CloseResult, VulcanError> {
-    execute_close_target_inner(ctx, symbol, None).await
-}
-
-async fn execute_close_target_inner(
-    ctx: &AppContext,
-    symbol: &str,
-    target_subaccount: Option<u8>,
-) -> Result<CloseResult, VulcanError> {
     let (wallet_name, authority) = crate::commands::trade::resolve_authority_name(ctx)?;
     let trader_state =
         crate::commands::trader_state::fetch_trader_state_snapshot(ctx, &authority, 0).await?;
+    let (wallet, authority, _) =
+        crate::commands::trade::resolve_wallet_and_pda(ctx, Some(&wallet_name)).await?;
+    close_position(ctx, &wallet, authority, &trader_state, symbol, None).await
+}
 
+/// Slippage bound for a reduce-only close. A close cannot add risk, so when
+/// no reference price is available it proceeds unbounded and says so rather
+/// than leaving the position open. Invalid slippage config or tick conversion
+/// errors are propagated before signing.
+async fn close_slippage_bound(
+    ctx: &AppContext,
+    symbol: &str,
+    side: Side,
+) -> Result<
+    (
+        Option<crate::commands::trade::SlippageBound>,
+        Option<String>,
+    ),
+    VulcanError,
+> {
+    let slippage_bps = ctx.config.trading.default_slippage_bps;
+    let reference_price = match crate::commands::market::fetch_market_quote_price(ctx, symbol).await
+    {
+        Ok(price) => price,
+        Err(err) => {
+            return Ok((
+                None,
+                Some(format!(
+                    "no slippage bound applied: reference price unavailable ({}: {})",
+                    err.code, err.message
+                )),
+            ));
+        }
+    };
+    let metadata = ctx.metadata().await?;
+    let calc = crate::commands::sizing::market_calculator(metadata, symbol)?;
+    let bound = crate::commands::trade::slippage_bound(calc, reference_price, side, slippage_bps)?;
+    Ok((Some(bound), None))
+}
+
+/// Reduce-only market order instructions for one position.
+#[allow(clippy::too_many_arguments)]
+async fn reduce_only_order_ixs(
+    builder: &phoenix_rise::core::PhoenixTxBuilder<'_>,
+    authority: Pubkey,
+    trader_pda_index: u8,
+    subaccount_index: u8,
+    symbol: &str,
+    side: Side,
+    num_base_lots: u64,
+    limit_price: Option<f64>,
+) -> Result<Vec<solana_sdk::instruction::Instruction>, VulcanError> {
+    let trader_pda =
+        phoenix_rise::api::TraderKey::derive_pda(&authority, trader_pda_index, subaccount_index);
+    let mut ticket = reduce_only_ticket(authority, trader_pda, symbol, side, num_base_lots);
+    if subaccount_index != 0 {
+        ticket = ticket.subaccount_index(subaccount_index);
+    }
+    if let Some(limit_price) = limit_price {
+        ticket = ticket.price(limit_price);
+    }
+    let ticket = ticket
+        .build()
+        .map_err(|e| VulcanError::api("BUILD_CLOSE_FAILED", e.to_string()))?;
+    builder
+        .place_market_order(ticket)
+        .await
+        .map_err(|e| VulcanError::api("BUILD_CLOSE_FAILED", e.to_string()))
+}
+
+/// Close one position with an already-unlocked wallet and trader-state
+/// snapshot.
+async fn close_position(
+    ctx: &AppContext,
+    wallet: &crate::wallet::ResolvedSigner,
+    authority: Pubkey,
+    trader_state: &crate::commands::trader_state::TraderStateResponse,
+    symbol: &str,
+    target_subaccount: Option<u8>,
+) -> Result<CloseResult, VulcanError> {
     let symbol_upper = symbol.to_ascii_uppercase();
 
     let (subaccount, pos) = if let Some(subaccount_index) = target_subaccount {
@@ -535,84 +745,55 @@ async fn execute_close_target_inner(
     };
 
     let subaccount_index = subaccount.subaccount_index;
+    let pda_index = trader_state.trader_pda_index;
     let is_long = pos.is_long();
     let close_side = if is_long { Side::Ask } else { Side::Bid };
-    let abs_size = pos.abs_base_lots();
     let metadata = ctx.metadata().await?;
-    let size_decimal = metadata
-        .get_perp_asset_metadata(&symbol_upper)
-        .map(|asset| {
-            decimal_from_signed_base_lots(
-                SignedBaseLots::new(pos.base_lots()),
-                asset.base_lot_decimals(),
-            )
-        })
-        .unwrap_or_else(|| UiDecimal::from_i64_with_decimals(pos.base_lots(), 0));
-    let size_str = size_decimal.ui;
+    let calc = crate::commands::sizing::market_calculator(metadata, &symbol_upper)?;
+    let size_closed =
+        crate::commands::sizing::signed_base_lots_to_token_string(calc, pos.base_lots());
     let side_closed_str = if is_long { "Long" } else { "Short" }.to_string();
 
-    let (wallet, authority, _) =
-        crate::commands::trade::resolve_wallet_and_pda(ctx, Some(&wallet_name)).await?;
-
+    let (bound, slippage_warning) = close_slippage_bound(ctx, &symbol_upper, close_side).await?;
     let builder = ctx.tx_builder().await?;
+    let mut ixs = reduce_only_order_ixs(
+        &builder,
+        authority,
+        pda_index,
+        subaccount_index,
+        &symbol_upper,
+        close_side,
+        pos.abs_base_lots(),
+        bound.map(|b| b.limit_price),
+    )
+    .await?;
 
-    let mut ixs = if subaccount_index == 0 {
-        // Cross-margin: use standard market order
-        let trader_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, 0, 0);
-        let ticket = phoenix_rise::core::MarketOrderTicket::builder()
-            .authority(authority)
-            .trader_account(trader_pda)
-            .symbol(symbol)
-            .side(close_side)
-            .num_base_lots(abs_size)
-            .build()
-            .map_err(|e| VulcanError::api("BUILD_CLOSE_FAILED", e.to_string()))?;
-
-        builder
-            .place_market_order(ticket)
-            .await
-            .map_err(|e| VulcanError::api("BUILD_CLOSE_FAILED", e.to_string()))?
-    } else {
-        let trader_pda = phoenix_rise::api::TraderKey::derive_pda(
-            &authority,
-            trader_state.trader_pda_index,
-            subaccount_index,
-        );
-        let ticket = phoenix_rise::core::MarketOrderTicket::builder()
-            .authority(authority)
-            .trader_account(trader_pda)
-            .symbol(symbol)
-            .side(close_side)
-            .num_base_lots(abs_size)
-            .subaccount_index(subaccount_index)
-            .build()
-            .map_err(|e| VulcanError::api("BUILD_CLOSE_FAILED", e.to_string()))?;
-
-        builder
-            .place_market_order(ticket)
-            .await
-            .map_err(|e| VulcanError::api("BUILD_CLOSE_FAILED", e.to_string()))?
-    };
-
-    // Auto-sweep only when the child has no other position/order-like state.
+    // Auto-sweep only when the child has no other position/order-like state
+    // and its quote balance would not turn the spot sweeps into no-ops. The
+    // sweep returns USDC and every held spot asset, covering a negative
+    // child quote balance from cross-margin first.
+    let mut spot_assets_swept = Vec::new();
     let (swept_subaccount, sweep_skipped_reason) = if subaccount_index > 0 {
-        if let Some(reason) = subaccount.sweep_blocker(Some(&symbol_upper)) {
+        if let Some(reason) = trader_state.sweep_blocker(subaccount, Some(&symbol_upper), true) {
             (None, Some(reason))
         } else {
-            let child_pda = phoenix_rise::api::TraderKey::derive_pda(
-                &authority,
-                trader_state.trader_pda_index,
+            let options = crate::commands::collateral::ChildSweepOptions::default();
+            let plan = crate::commands::collateral::plan_child_sweep(
+                &trader_state.trader,
                 subaccount_index,
+                options.cover_debt,
             );
-            let parent_pda = phoenix_rise::api::TraderKey::derive_pda(
-                &authority,
-                trader_state.trader_pda_index,
-                0,
-            );
-            let sweep_ixs = builder
-                .build_transfer_collateral_child_to_parent(authority, child_pda, parent_pda)
-                .map_err(|e| VulcanError::api("BUILD_SWEEP_FAILED", e.to_string()))?;
-            ixs.extend(sweep_ixs);
+            spot_assets_swept = plan
+                .spot_asset_indexes
+                .iter()
+                .map(|idx| format!("{idx:#x}"))
+                .collect();
+            ixs.extend(crate::commands::collateral::child_sweep_ixs(
+                &builder,
+                &trader_state.trader,
+                subaccount_index,
+                options,
+            )?);
             (Some(subaccount_index), None)
         }
     } else {
@@ -620,22 +801,55 @@ async fn execute_close_target_inner(
     };
 
     let num_ixs = ixs.len();
-    let sig = crate::commands::trade::send_or_dry_run(ctx, ixs, &wallet).await?;
+    let sig = crate::commands::trade::send_or_dry_run(ctx, ixs, wallet).await?;
 
     Ok(CloseResult {
         symbol: symbol.to_string(),
         side_closed: side_closed_str,
-        size_closed: size_str,
+        size_closed,
         dry_run: ctx.dry_run,
         tx_signature: sig,
         num_instructions: num_ixs,
         swept_subaccount,
         sweep_skipped_reason,
+        spot_assets_swept,
+        slippage_bps: bound.map(|b| b.slippage_bps),
+        worst_price: bound.map(|b| b.limit_price),
+        slippage_warning,
     })
 }
 
+/// Split per-position outcomes into closed positions and failures.
+fn aggregate_close_results(
+    outcomes: Vec<((u8, String), Result<CloseResult, VulcanError>)>,
+    dry_run: bool,
+) -> CloseAllResult {
+    let mut closed = Vec::new();
+    let mut failed = Vec::new();
+    for ((subaccount_index, symbol), outcome) in outcomes {
+        match outcome {
+            Ok(result) => closed.push(result),
+            Err(err) => failed.push(crate::commands::trade::BatchItemFailure::from_error(
+                &symbol,
+                Some(subaccount_index),
+                &err,
+            )),
+        }
+    }
+    let total_closed = closed.len();
+    CloseAllResult {
+        closed,
+        failed,
+        total_closed,
+        dry_run,
+    }
+}
+
+/// Close every open position. The wallet is unlocked once and each position
+/// is its own transaction; a failing position is reported in `failed`
+/// without dropping the positions already closed.
 pub async fn execute_close_all_inner(ctx: &AppContext) -> Result<CloseAllResult, VulcanError> {
-    let (_, authority) = crate::commands::trade::resolve_authority_name(ctx)?;
+    let (wallet_name, authority) = crate::commands::trade::resolve_authority_name(ctx)?;
     let trader_state =
         crate::commands::trader_state::fetch_trader_state_snapshot(ctx, &authority, 0).await?;
 
@@ -644,29 +858,40 @@ pub async fn execute_close_all_inner(ctx: &AppContext) -> Result<CloseAllResult,
         .subaccounts
         .iter()
         .flat_map(|subaccount| {
-            subaccount.positions.iter().map(|position| {
-                (
-                    subaccount.subaccount_index,
-                    position.symbol.to_ascii_uppercase(),
-                )
-            })
+            subaccount
+                .positions
+                .iter()
+                .filter(|position| position.base_lots() != 0)
+                .map(|position| {
+                    (
+                        subaccount.subaccount_index,
+                        position.symbol.to_ascii_uppercase(),
+                    )
+                })
         })
         .collect();
     targets.sort();
     targets.dedup();
-
-    let mut closed = Vec::with_capacity(targets.len());
-    for (subaccount_index, symbol) in &targets {
-        let result = execute_close_target_inner(ctx, symbol, Some(*subaccount_index)).await?;
-        closed.push(result);
+    if targets.is_empty() {
+        return Ok(aggregate_close_results(Vec::new(), ctx.dry_run));
     }
 
-    let total_closed = closed.len();
-    Ok(CloseAllResult {
-        closed,
-        total_closed,
-        dry_run: ctx.dry_run,
-    })
+    let (wallet, authority, _) =
+        crate::commands::trade::resolve_wallet_and_pda(ctx, Some(&wallet_name)).await?;
+    let mut outcomes = Vec::with_capacity(targets.len());
+    for (subaccount_index, symbol) in targets {
+        let outcome = close_position(
+            ctx,
+            &wallet,
+            authority,
+            &trader_state,
+            &symbol,
+            Some(subaccount_index),
+        )
+        .await;
+        outcomes.push(((subaccount_index, symbol), outcome));
+    }
+    Ok(aggregate_close_results(outcomes, ctx.dry_run))
 }
 
 pub async fn execute_reduce_inner(
@@ -687,48 +912,24 @@ pub async fn execute_reduce_inner(
     let is_long = pos.is_long();
     let reduce_side = if is_long { Side::Ask } else { Side::Bid };
     let side_str = if is_long { "Long" } else { "Short" }.to_string();
-    let num_base_lots = size as u64;
+    let num_base_lots = validate_reduce_base_lots(size, pos.abs_base_lots())?;
 
     let (wallet, authority, _) =
         crate::commands::trade::resolve_wallet_and_pda(ctx, Some(&wallet_name)).await?;
 
+    let (bound, slippage_warning) = close_slippage_bound(ctx, &symbol_upper, reduce_side).await?;
     let builder = ctx.tx_builder().await?;
-    let ixs = if subaccount_index == 0 {
-        let trader_pda = phoenix_rise::api::TraderKey::derive_pda(&authority, 0, 0);
-        let ticket = phoenix_rise::core::MarketOrderTicket::builder()
-            .authority(authority)
-            .trader_account(trader_pda)
-            .symbol(symbol)
-            .side(reduce_side)
-            .num_base_lots(num_base_lots)
-            .build()
-            .map_err(|e| VulcanError::api("BUILD_REDUCE_FAILED", e.to_string()))?;
-
-        builder
-            .place_market_order(ticket)
-            .await
-            .map_err(|e| VulcanError::api("BUILD_REDUCE_FAILED", e.to_string()))?
-    } else {
-        let trader_pda = phoenix_rise::api::TraderKey::derive_pda(
-            &authority,
-            trader_state.trader_pda_index,
-            subaccount_index,
-        );
-        let ticket = phoenix_rise::core::MarketOrderTicket::builder()
-            .authority(authority)
-            .trader_account(trader_pda)
-            .symbol(symbol)
-            .side(reduce_side)
-            .num_base_lots(num_base_lots)
-            .subaccount_index(subaccount_index)
-            .build()
-            .map_err(|e| VulcanError::api("BUILD_REDUCE_FAILED", e.to_string()))?;
-
-        builder
-            .place_market_order(ticket)
-            .await
-            .map_err(|e| VulcanError::api("BUILD_REDUCE_FAILED", e.to_string()))?
-    };
+    let ixs = reduce_only_order_ixs(
+        &builder,
+        authority,
+        trader_state.trader_pda_index,
+        subaccount_index,
+        &symbol_upper,
+        reduce_side,
+        num_base_lots,
+        bound.map(|b| b.limit_price),
+    )
+    .await?;
 
     let num_ixs = ixs.len();
     let sig = crate::commands::trade::send_or_dry_run(ctx, ixs, &wallet).await?;
@@ -736,12 +937,16 @@ pub async fn execute_reduce_inner(
     Ok(CloseResult {
         symbol: symbol.to_string(),
         side_closed: side_str,
-        size_closed: format!("{}", size),
+        size_closed: format!("{}", num_base_lots),
         dry_run: ctx.dry_run,
         tx_signature: sig,
         num_instructions: num_ixs,
         swept_subaccount: None,
         sweep_skipped_reason: None,
+        spot_assets_swept: Vec::new(),
+        slippage_bps: bound.map(|b| b.slippage_bps),
+        worst_price: bound.map(|b| b.limit_price),
+        slippage_warning,
     })
 }
 
@@ -928,5 +1133,100 @@ pub async fn execute(ctx: &AppContext, cmd: PositionCommand) -> Result<(), Vulca
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phoenix_rise::core::PhoenixTxBuilder;
+    use phoenix_rise::ix::types::OrderFlags;
+
+    #[test]
+    fn close_and_reduce_tickets_are_reduce_only() {
+        // Without the flag a close racing a fill could open the opposite side.
+        let metadata = crate::commands::trader_state::tests::metadata(false);
+        let builder = PhoenixTxBuilder::new(&metadata);
+        let authority = Pubkey::new_from_array([7; 32]);
+        for subaccount_index in [0_u8, 1] {
+            let trader_pda =
+                phoenix_rise::api::TraderKey::derive_pda(&authority, 0, subaccount_index);
+            let ticket = reduce_only_ticket(authority, trader_pda, "SOL", Side::Ask, 5)
+                .subaccount_index(subaccount_index)
+                .build()
+                .expect("ticket builds");
+            let params = ticket
+                .to_params(builder.order_ticket_metadata("SOL").expect("SOL metadata"))
+                .expect("params resolve");
+            assert_eq!(params.order_flags(), OrderFlags::ReduceOnly);
+        }
+    }
+
+    #[test]
+    fn reduce_size_rejects_invalid_sizes() {
+        for size in [f64::NAN, f64::INFINITY, -1.0, 0.0, 0.5] {
+            let err = validate_reduce_base_lots(size, 100).unwrap_err();
+            assert_eq!(err.code, "INVALID_REDUCE_SIZE", "size {size}");
+        }
+    }
+
+    #[test]
+    fn reduce_size_rejects_more_than_the_position() {
+        // Oversized reduce sells through zero into a new position.
+        let err = validate_reduce_base_lots(101.0, 100).unwrap_err();
+        assert_eq!(err.code, "REDUCE_SIZE_EXCEEDS_POSITION");
+        assert!(err.message.contains("100 base lots"));
+    }
+
+    fn closed(symbol: &str, sig: &str) -> CloseResult {
+        CloseResult {
+            symbol: symbol.to_string(),
+            side_closed: "Long".to_string(),
+            size_closed: "1".to_string(),
+            dry_run: false,
+            tx_signature: Some(sig.to_string()),
+            num_instructions: 1,
+            swept_subaccount: None,
+            sweep_skipped_reason: None,
+            spot_assets_swept: Vec::new(),
+            slippage_bps: Some(50),
+            worst_price: Some(99.5),
+            slippage_warning: None,
+        }
+    }
+
+    #[test]
+    fn close_all_keeps_closed_positions_after_a_failure() {
+        // One failing close used to abort close-all with `?`, hiding the
+        // signatures of positions already closed.
+        let outcomes = vec![
+            ((0, "BTC".to_string()), Ok(closed("BTC", "sig-btc"))),
+            (
+                (3, "ETH".to_string()),
+                Err(VulcanError::tx_failed("TX_SEND_FAILED", "slippage")
+                    .with_tx_signature("sig-eth")),
+            ),
+            ((0, "SOL".to_string()), Ok(closed("SOL", "sig-sol"))),
+        ];
+        let result = aggregate_close_results(outcomes, false);
+        assert_eq!(result.total_closed, 2);
+        assert_eq!(
+            result
+                .closed
+                .iter()
+                .map(|c| c.tx_signature.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("sig-btc"), Some("sig-sol")]
+        );
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].symbol, "ETH");
+        assert_eq!(result.failed[0].subaccount_index, Some(3));
+        assert_eq!(result.failed[0].tx_signature.as_deref(), Some("sig-eth"));
+    }
+
+    #[test]
+    fn reduce_size_accepts_up_to_the_position() {
+        assert_eq!(validate_reduce_base_lots(100.0, 100).unwrap(), 100);
+        assert_eq!(validate_reduce_base_lots(40.9, 100).unwrap(), 40);
     }
 }

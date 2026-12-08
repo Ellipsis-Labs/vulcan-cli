@@ -61,6 +61,8 @@ Example: Want 0.5 SOL, decimals=2 → 0.5 * 100 = 50 base lots.
 - Check leverage tiers — larger positions have lower max leverage. (Paper applies a simulated tier from market info; live reads `vulcan_margin_leverage_tiers`.)
 - Factor in existing positions (same-side increases exposure, opposite-side reduces). Use `vulcan_paper_positions` in paper, `vulcan_position_list` live.
 - For market orders, check `vulcan_market_orderbook` when size may be large relative to visible liquidity and warn about slippage. Safe in any mode.
+- Live market orders are bounded at `trading.default_slippage_bps` from mark unless you pass `slippage_bps`. Report the returned `worst_price`.
+- For isolated orders, `collateral` is the target USDC in the isolated subaccount; only the shortfall moves from cross margin.
 
 ### 4. Confirm with user
 
@@ -151,6 +153,8 @@ vulcan_trade → {
   acknowledged: true
 }
 ```
+
+To fund the isolated subaccount with a spot asset instead of USDC, add `collateral_asset` (for example `"SOL"`). Then `collateral` is the exact amount of that asset moved from cross margin, in its token units, not a USDC target.
 
 ## Reduce-Only Orders
 

@@ -68,7 +68,7 @@ Phoenix API auth is separate from wallet unlock. It improves authenticated reads
 
 1. All dangerous operations require explicit approval: `acknowledged: true` through MCP or `--yes` through CLI.
 2. Always call `vulcan_market_info` before using base-lot `size`.
-3. Always call `vulcan_margin_status` before opening positions.
+3. Always call `vulcan_margin_status` before opening positions. Collateral can be USDC or spot assets such as SOL: judge buying power from `effective_collateral`, not the USDC-only `collateral_balance`. `available_to_withdraw` is USDC only; each spot balance carries its own `max_withdrawable`.
 4. Always call `vulcan_position_list` before trading.
 5. Never guess lot sizes.
 6. Report every execution event and transaction signature immediately.
@@ -93,6 +93,19 @@ base_lots = desired_tokens * 10^base_lots_decimals
 Live market orders can also use `tokens` or `notional_usdc`. Provide exactly one of `size`, `tokens`, or `notional_usdc` for market orders. Live limit orders require `size` and `price`. Paper trading may accept `tokens` more broadly for local simulation.
 
 When sizing market orders with `tokens` or `notional_usdc`, the trade tool resolves lot conversion internally. Still fetch portfolio state before opening exposure, and fetch ticker/orderbook when the user needs price, funding, spread, or liquidity context.
+
+Token and notional sizes always round **down** to whole base lots, so an order never exceeds the requested amount or budget. A request below one lot fails with `SIZE_TOO_SMALL` instead of being raised to one lot.
+
+## Order Protection Defaults
+
+- Live market orders, position closes, and reduces carry a worst-price bound of `trading.default_slippage_bps` from the current mark. Override it per market order with `slippage_bps` (MCP) or `--slippage-bps` (CLI). Results report `slippage_bps` and `worst_price`. If a close or reduce cannot fetch a price, it proceeds without a bound and returns `slippage_warning`.
+- Isolated `collateral` is a **target** for the isolated subaccount, not an amount to add: only the shortfall is moved from cross margin.
+- Collateral moves (`deposit`, `withdraw`, `transfer`, `add-collateral`) take `asset` (default `USDC`; list accepted assets with `vulcan_margin_assets`) and amounts in token units of that asset. Spot deposits fail with `SPOT_COLLATERAL_CAP_EXCEEDED` instead of landing as uncounted excess, and spot withdrawals are bounded by `max_withdrawable`. Isolated trades fund from a spot asset with `collateral_asset`.
+- When instant USDC withdrawals are paused, `withdraw` fails with `INSTANT_WITHDRAWALS_UNAVAILABLE`; retry with `queued: true`, then call `vulcan_margin_withdraw_complete` once the request is processed. Vulcan never switches to a queued withdrawal on its own.
+- `vulcan_margin_swap` swaps collateral on cross margin only. Vulcan checks the server quote against `slippage_bps` and runs a margin/cap preflight before signing; a failure means nothing was signed.
+- Closing an isolated position, `close-all`, and `transfer-child-to-parent` sweep the child's spot collateral back with its USDC. A negative child USDC balance is covered from cross margin first unless `cover_debt: false`; when the sweep cannot run, results carry `sweep_skipped_reason`.
+- TP/SL are conditional orders only. Legacy stop-loss orders placed by older tools are not listed or cancelled by Vulcan.
+- `position close-all` and `trade cancel` with `all-markets` scope return partial results: successes plus a `failed` list with per-market `code`, `message`, and `retryable`. Re-check positions or orders for every failed market.
 
 ## Execution Reporting
 
@@ -196,7 +209,7 @@ Route on `.error.category`:
 - `api` - Check Phoenix API state and inspect the message.
 - `network` - Retry with backoff when safe.
 - `rate_limit` - Wait and retry.
-- `tx_failed` - Verify account, position, and order state before retrying. Never blind-retry on-chain transactions.
+- `tx_failed` - Verify account, position, and order state before retrying. Never blind-retry on-chain transactions. `TX_STATUS_UNKNOWN` means the transaction was submitted but its outcome is unconfirmed: the message names the signature; reconcile it on-chain and never resend. Strategy runs pause on it, and resume checks the signature on-chain first (`STRATEGY_TX_RECONCILE_REQUIRED` when it is still unresolved).
 - `dangerous_gate` - Add `acknowledged: true` only after explicit approval.
 - `io` - Check filesystem permissions.
 - `internal` - Report a bug.

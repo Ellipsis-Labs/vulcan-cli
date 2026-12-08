@@ -107,15 +107,17 @@ Check balances:
 vulcan_wallet_balance → {}
 ```
 
-`vulcan_wallet_balance` is wallet funds only. Trader collateral is separate USDC already deposited into Phoenix; use `vulcan_portfolio` or `vulcan agent health -o json` to view deposited collateral.
+`vulcan_wallet_balance` is wallet funds only. Trader collateral is separate: USDC (and any spot collateral such as SOL) already deposited into Phoenix; use `vulcan_portfolio` or `vulcan agent health -o json` to view deposited collateral.
 
 ## Step 4: Register Trader Account
 
-A referral code is optional: when the user has one, pass it; when omitted, Vulcan registers with its default referral code. The setup wizard prompts for an optional referral code interactively:
+A referral code is optional. Without one, Vulcan registers through Phoenix builder onboarding; with one, it uses the referral activation flow. The setup wizard prompts for an optional referral code interactively:
 
 ```bash
 vulcan account register
 vulcan account register --referral-code <CODE>
+vulcan account register --max-positions 64
+vulcan account register --trader-authority <PUBKEY>
 ```
 
 For MCP:
@@ -123,9 +125,17 @@ For MCP:
 ```
 vulcan_account_register → { acknowledged: true }
 vulcan_account_register → { referral_code: "YOUR_CODE", acknowledged: true }
+vulcan_account_register → { trader_authority: "<PUBKEY>", max_positions: 64, acknowledged: true }
 ```
 
-Registration submits a signed onboarding transaction for the default cross-margin subaccount via `/v1/referral/activate-tx`; the wallet pays the transaction fee and trader-account rent, and the API adds the onboarder co-signature. If the trader is already registered, verify with `vulcan_account_info`.
+Both flows register the default cross-margin subaccount. The wallet signs and pays the transaction fee and trader-account rent, and Phoenix adds the onboarder co-signature.
+
+- Builder onboarding (no referral code) asks `/v1/exchange/build-register-ixs` for the instructions, simulates and signs locally, then submits via `/v1/exchange/send-register-ixs`. Vulcan refuses to sign if the API returns instructions for another trader, fee payer, or a program outside Phoenix and compute budget.
+- Referral registration (`--referral-code`) submits via `/v1/referral/activate-tx`. It registers only the active wallet, so it cannot be combined with `--trader-authority`.
+- `--max-positions` sets the cross-margin position capacity, 32 to 128 (default 128). Fewer positions means a smaller account and less rent.
+- `--trader-authority` registers a different authority, which may be an off-curve address such as a PDA. The active wallet still pays fees and rent.
+
+If the trader is already registered, the command reports `already_registered`; verify with `vulcan_account_info`.
 
 ## Step 5: Deposit Collateral
 

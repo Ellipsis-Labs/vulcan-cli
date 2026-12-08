@@ -168,6 +168,7 @@ mod tests {
             slices: Vec::new(),
             last_updated_at: last_updated_at.to_rfc3339(),
             pause_reason: None,
+            unknown_tx_outcomes: Vec::new(),
             safety_policy: None,
         }
     }

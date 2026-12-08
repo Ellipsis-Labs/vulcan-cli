@@ -70,6 +70,8 @@ On-chain transactions can fail in complex ways. **Never blind-retry.**
    5. Re-attempt the operation if state is clean
    ```
 
+4. **`TX_STATUS_UNKNOWN`** — the transaction was submitted but neither confirmed nor rejected (timeout, dropped connection). The message carries the signature. Do not resend: check that signature and the position/orders first. A signature the RPC cannot find is not proof it never landed: a lagging or non-archival node can omit it. Strategy runs pause on this error; their resume settles the signature only on an on-chain confirmation or on-chain error, and otherwise returns `STRATEGY_TX_RECONCILE_REQUIRED`.
+
 ## Network Error Recovery
 
 ```

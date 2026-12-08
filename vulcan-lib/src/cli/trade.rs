@@ -25,12 +25,20 @@ pub enum TradeCommand {
         /// Use isolated margin
         #[arg(long)]
         isolated: bool,
-        /// USDC collateral for isolated subaccount
+        /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
+        /// Asset funding --collateral (default USDC). For a spot asset such as
+        /// SOL, --collateral is the amount of that asset moved from cross
+        /// margin into the isolated subaccount (not a target level)
+        #[arg(long, requires = "collateral")]
+        collateral_asset: Option<String>,
         /// Reduce-only order
         #[arg(long)]
         reduce_only: bool,
+        /// Worst acceptable fill, in basis points from the current mid (defaults to trading.default_slippage_bps)
+        #[arg(long)]
+        slippage_bps: Option<u32>,
     },
 
     /// Place a market sell order
@@ -54,12 +62,20 @@ pub enum TradeCommand {
         /// Use isolated margin
         #[arg(long)]
         isolated: bool,
-        /// USDC collateral for isolated subaccount
+        /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
+        /// Asset funding --collateral (default USDC). For a spot asset such as
+        /// SOL, --collateral is the amount of that asset moved from cross
+        /// margin into the isolated subaccount (not a target level)
+        #[arg(long, requires = "collateral")]
+        collateral_asset: Option<String>,
         /// Reduce-only order
         #[arg(long)]
         reduce_only: bool,
+        /// Worst acceptable fill, in basis points from the current mid (defaults to trading.default_slippage_bps)
+        #[arg(long)]
+        slippage_bps: Option<u32>,
     },
 
     /// Place a limit buy order
@@ -79,9 +95,14 @@ pub enum TradeCommand {
         /// Use isolated margin
         #[arg(long)]
         isolated: bool,
-        /// USDC collateral for isolated subaccount
+        /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
+        /// Asset funding --collateral (default USDC). For a spot asset such as
+        /// SOL, --collateral is the amount of that asset moved from cross
+        /// margin into the isolated subaccount (not a target level)
+        #[arg(long, requires = "collateral")]
+        collateral_asset: Option<String>,
         /// Explicit isolated subaccount index to place on
         #[arg(long, requires = "isolated")]
         subaccount_index: Option<u8>,
@@ -107,9 +128,14 @@ pub enum TradeCommand {
         /// Use isolated margin
         #[arg(long)]
         isolated: bool,
-        /// USDC collateral for isolated subaccount
+        /// Target USDC collateral for the isolated subaccount; only the shortfall is transferred from cross margin
         #[arg(long, requires = "isolated")]
         collateral: Option<f64>,
+        /// Asset funding --collateral (default USDC). For a spot asset such as
+        /// SOL, --collateral is the amount of that asset moved from cross
+        /// margin into the isolated subaccount (not a target level)
+        #[arg(long, requires = "collateral")]
+        collateral_asset: Option<String>,
         /// Explicit isolated subaccount index to place on
         #[arg(long, requires = "isolated")]
         subaccount_index: Option<u8>,
